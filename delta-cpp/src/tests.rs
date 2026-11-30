@@ -308,3 +308,129 @@ fn pushed_filter_and_dv_work_together_through_the_bridge() {
     c.substrait_filter_bytes = vec![1, 2, 3];
     assert!(new_delta_file_reader(c).is_err());
 }
+
+// ---- Projection ------------------------------------------------------------------------------
+
+mod projection {
+    use super::*;
+    use arrow_array::{ArrayRef, StringArray, StructArray};
+    use arrow_schema::{DataType as ADataType, Field};
+    use std::sync::Arc;
+
+    /// Six rows: a int, b struct<x int, y string>, c long.
+    fn write_file(tag: &str) -> String {
+        use parquet::arrow::ArrowWriter;
+        let dir = std::env::temp_dir().join(format!("delta-cpp-proj-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.parquet");
+        let a: ArrayRef = Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4, 5]));
+        let x: ArrayRef = Arc::new(Int32Array::from(vec![10, 11, 12, 13, 14, 15]));
+        let y: ArrayRef = Arc::new(StringArray::from(vec!["p", "q", "r", "s", "t", "u"]));
+        let b: ArrayRef = Arc::new(StructArray::from(vec![
+            (Arc::new(Field::new("x", ADataType::Int32, true)), x),
+            (Arc::new(Field::new("y", ADataType::Utf8, true)), y),
+        ]));
+        let c: ArrayRef = Arc::new(Int64Array::from(vec![100, 101, 102, 103, 104, 105]));
+        let batch = RecordBatch::try_from_iter([("a", a), ("b", b), ("c", c)]).unwrap();
+        let mut w =
+            ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None)
+                .unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn ctx_for(path: &str, schema: &str, dv: &str) -> FfiDeltaScanContext {
+        FfiDeltaScanContext {
+            table_root: String::new(),
+            file_path: path.to_string(),
+            file_size: 0,
+            dv_descriptor_json: dv.to_string(),
+            physical_schema_json: schema.to_string(),
+            props_keys: vec![],
+            props_values: vec![],
+            substrait_filter_bytes: vec![],
+        }
+    }
+
+    fn fields(f: &[&str]) -> String {
+        format!(r#"{{"type":"struct","fields":[{}]}}"#, f.join(","))
+    }
+    const A: &str = r#"{"name":"a","type":"integer","nullable":true,"metadata":{}}"#;
+    const C: &str = r#"{"name":"c","type":"long","nullable":true,"metadata":{}}"#;
+    fn b(inner: &[&str]) -> String {
+        format!(
+            r#"{{"name":"b","type":{{"type":"struct","fields":[{}]}},"nullable":true,"metadata":{{}}}}"#,
+            inner.join(",")
+        )
+    }
+    const Y: &str = r#"{"name":"y","type":"string","nullable":true,"metadata":{}}"#;
+
+    fn rows(batches: &[RecordBatch]) -> usize {
+        batches.iter().map(|b| b.num_rows()).sum()
+    }
+
+    #[test]
+    fn only_the_requested_columns_come_back_in_the_requested_order() {
+        let path = write_file("order");
+        let out = read_batches(ctx_for(&path, &fields(&[C, A]), "")).unwrap();
+        let names: Vec<_> = out[0]
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        assert_eq!(names, ["c", "a"]);
+        assert_eq!(rows(&out), 6);
+    }
+
+    #[test]
+    fn a_nested_struct_can_be_pruned_to_some_of_its_fields() {
+        let path = write_file("nested");
+        let out = read_batches(ctx_for(&path, &fields(&[&b(&[Y])]), "")).unwrap();
+        let s = out[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert_eq!(s.num_columns(), 1);
+        assert_eq!(s.fields()[0].name(), "y");
+        let y = s.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(y.value(5), "u");
+    }
+
+    #[test]
+    fn no_columns_still_counts_rows() {
+        // `select count(*)` asks for no columns at all.
+        let path = write_file("empty");
+        let out = read_batches(ctx_for(&path, &fields(&[]), "")).unwrap();
+        assert_eq!(rows(&out), 6);
+        assert!(out.iter().all(|b| b.num_columns() == 0));
+    }
+
+    #[test]
+    fn no_columns_with_a_dv_counts_only_live_rows() {
+        // The DV fixture has 10 rows and deletes 2 of them.
+        let dv = logged_descriptor().to_string();
+        let mut c = ctx(root_url().as_str(), &dv);
+        c.physical_schema_json = fields(&[]);
+        let out = read_batches(c).unwrap();
+        assert_eq!(rows(&out), 8);
+        assert!(out.iter().all(|b| b.num_columns() == 0));
+        // And without a DV.
+        let mut c = ctx("", "");
+        c.physical_schema_json = fields(&[]);
+        assert_eq!(rows(&read_batches(c).unwrap()), 10);
+    }
+
+    #[test]
+    fn no_columns_with_a_pushed_filter_that_skips_everything() {
+        use crate::filter::tests::{bytes, call, col, i32_};
+        let path = write_file("empty-filter");
+        let mut c = ctx_for(&path, &fields(&[]), "");
+        // `a` is not projected, so the filter's column is not in the read schema: nothing is pushed
+        // and every row is still counted.
+        c.substrait_filter_bytes = bytes(&["a"], call("gt", vec![col(0), i32_(100)]));
+        assert_eq!(rows(&read_batches(c).unwrap()), 6);
+    }
+}
