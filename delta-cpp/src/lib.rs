@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+mod filter;
 mod reader;
 pub mod store;
 mod util;
@@ -36,6 +37,12 @@ pub mod ffi {
         /// same bucket and options share one connection pool, so keep them stable across splits.
         props_keys: Vec<String>,
         props_values: Vec<String>,
+        /// Filter to use for skipping row groups: a serialized Substrait `ExtendedExpression`
+        /// (filter, base schema and function table), with column names as in
+        /// `physical_schema_json`. Empty means none. It is only a hint: unsupported parts are
+        /// ignored, rows inside a kept row group are not filtered, and the caller must still apply
+        /// the real filter.
+        substrait_filter_bytes: Vec<u8>,
     }
 
     unsafe extern "C++" {
@@ -54,6 +61,9 @@ pub mod ffi {
         /// must pass it to `delta_free_arrow_stream` exactly once.
         fn read(self: &DeltaFileReader) -> Result<*mut ArrowArrayStream>;
 
+        /// How many conjuncts of the pushed filter the reader can use, 0 if none. For diagnostics.
+        fn pushed_conjuncts(self: &DeltaFileReader) -> u32;
+
         /// Frees a stream returned by `read`. Null is a no-op.
         unsafe fn delta_free_arrow_stream(ptr: *mut ArrowArrayStream);
     }
@@ -65,6 +75,7 @@ pub struct DeltaFileReader {
     file: reader::DataFile,
     schema: delta_kernel::schema::SchemaRef,
     deleted: Option<Vec<u64>>,
+    pushed: Option<filter::Pushed>,
 }
 
 pub fn new_delta_file_reader(
@@ -86,15 +97,21 @@ pub fn new_delta_file_reader(
     let schema = reader::parse_schema(&ctx.physical_schema_json)?;
     let deleted =
         reader::resolve_deleted_rows(&ctx.dv_descriptor_json, &ctx.table_root, &options, &engine)?;
+    let pushed = filter::lower(&ctx.substrait_filter_bytes, &schema)?;
     Ok(Box::new(DeltaFileReader {
         engine,
         file,
         schema,
         deleted,
+        pushed,
     }))
 }
 
 impl DeltaFileReader {
+    pub fn pushed_conjuncts(&self) -> u32 {
+        self.pushed.as_ref().map_or(0, |p| p.conjuncts)
+    }
+
     pub fn read(&self) -> Result<*mut ffi::ArrowArrayStream, String> {
         guard_no_runtime("read")?;
         let reader = reader::open_with(
@@ -102,7 +119,7 @@ impl DeltaFileReader {
             &self.file,
             self.schema.clone(),
             self.deleted.as_deref(),
-            None,
+            self.pushed.as_ref().map(|p| p.predicate.clone()),
         )?;
         Ok(util::create_raw_pointer_for_record_batch_reader(reader))
     }
