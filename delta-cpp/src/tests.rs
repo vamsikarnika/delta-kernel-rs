@@ -41,6 +41,7 @@ fn ctx(root: &str, dv: &str) -> FfiDeltaScanContext {
         physical_schema_json: VALUE_INT.to_string(),
         props_keys: vec![],
         props_values: vec![],
+        substrait_filter_bytes: vec![],
     }
 }
 
@@ -274,4 +275,36 @@ fn z85_encode(bytes: &[u8]) -> String {
         out.push_str(std::str::from_utf8(&c).unwrap());
     }
     out
+}
+
+#[test]
+fn pushed_filter_and_dv_work_together_through_the_bridge() {
+    use crate::filter::tests::{bytes, call, col, i32_};
+    let dv = logged_descriptor().to_string();
+    // The table holds 0..=9 and the DV deletes 0 and 9. `value > 5` keeps the one row group, so
+    // the reader still returns the DV-filtered rows; Velox applies `value > 5` itself.
+    let mut c = ctx(root_url().as_str(), &dv);
+    c.substrait_filter_bytes = bytes(&["value"], call("gt", vec![col(0), i32_(5)]));
+    let reader = new_delta_file_reader(c).unwrap();
+    assert_eq!(reader.pushed_conjuncts(), 1);
+    drop(reader);
+    let mut c = ctx(root_url().as_str(), &dv);
+    c.substrait_filter_bytes = bytes(&["value"], call("gt", vec![col(0), i32_(5)]));
+    assert_eq!(read_values(c).unwrap(), LIVE);
+
+    // A filter that proves no row group can match returns nothing (value is never > 100).
+    let mut c = ctx(root_url().as_str(), &dv);
+    c.substrait_filter_bytes = bytes(&["value"], call("gt", vec![col(0), i32_(100)]));
+    assert!(read_values(c).unwrap().is_empty());
+
+    // No filter, and an unsupported one, push nothing.
+    assert_eq!(
+        new_delta_file_reader(ctx("", ""))
+            .unwrap()
+            .pushed_conjuncts(),
+        0
+    );
+    let mut c = ctx("", "");
+    c.substrait_filter_bytes = vec![1, 2, 3];
+    assert!(new_delta_file_reader(c).is_err());
 }
