@@ -7,7 +7,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow_array::{Array, BooleanArray, Int64Array, RecordBatch, RecordBatchReader};
+use arrow_array::{
+    Array, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, RecordBatchReader,
+};
 use arrow_schema::{ArrowError, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
 use arrow_select::filter::filter_record_batch;
 use delta_kernel::actions::deletion_vector::DeletionVectorDescriptor;
@@ -172,7 +174,10 @@ pub fn drop_deleted(batch: RecordBatch, deleted: &[u64]) -> Result<RecordBatch, 
     let mut fields = batch.schema().fields().to_vec();
     columns.remove(idx);
     fields.remove(idx);
-    let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns)?;
+    // With every real column projected away (`count(*)`), only the row count is left to carry.
+    let options = RecordBatchOptions::new().with_row_count(Some(n));
+    let batch =
+        RecordBatch::try_new_with_options(Arc::new(ArrowSchema::new(fields)), columns, &options)?;
     if any {
         filter_record_batch(&batch, &BooleanArray::from(keep))
     } else {
@@ -190,7 +195,9 @@ fn external<E: std::error::Error + Send + Sync + 'static>(e: E) -> ArrowError {
 struct LiveRows {
     batches: KernelBatches,
     schema: ArrowSchemaRef,
-    /// Sorted positions of deleted rows. Empty means the batches carry no row-index column.
+    /// Whether the batches carry the row-index helper column, to be removed on the way out.
+    helper: bool,
+    /// Sorted positions of deleted rows. May be empty.
     deleted: Vec<u64>,
     /// True when the whole file is read, so every deleted position must exist in it. False once a
     /// predicate may skip row groups: the rows after the last one read are then unknown.
@@ -208,7 +215,7 @@ impl LiveRows {
         let batch = ArrowEngineData::try_from_engine_data(data)
             .map_err(external)
             .map(RecordBatch::from)?;
-        if self.deleted.is_empty() {
+        if !self.helper {
             return Ok(batch);
         }
         let positions = batch
@@ -282,8 +289,11 @@ pub fn open_with(
         .try_into_arrow()
         .map_err(|e: ArrowError| format!("schema to arrow: {e}"))?;
     let deleted = deleted.map(<[u64]>::to_vec).unwrap_or_default();
-    // Ask the kernel for each row's real position in the file, only when there is a DV to apply.
-    let read_schema = if deleted.is_empty() {
+    // Ask the kernel for each row's real position in the file when there is a DV to apply. Also
+    // when no column is wanted (`count(*)`): the kernel cannot read an empty schema, so it reads
+    // the position alone and the batches are emptied of columns on the way out.
+    let helper = !deleted.is_empty() || physical_schema.fields().len() == 0;
+    let read_schema = if !helper {
         physical_schema
     } else {
         Arc::new(
@@ -300,6 +310,7 @@ pub fn open_with(
     Ok(LiveRows {
         batches,
         schema: Arc::new(arrow_schema),
+        helper,
         deleted,
         whole_file,
         rows_seen: 0,
@@ -332,6 +343,7 @@ mod tests {
         LiveRows {
             batches: Box::new(data.into_iter()),
             schema: Arc::new(ArrowSchema::empty()),
+            helper: true,
             deleted,
             whole_file,
             rows_seen: 0,
