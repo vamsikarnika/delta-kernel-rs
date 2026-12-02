@@ -105,6 +105,56 @@ fn redact(url: &Url) -> String {
     u.to_string()
 }
 
+/// Checks the options that `object_store` builds requests from. A bad endpoint or region does not
+/// fail when the store is built; it panics later, inside an I/O worker, when the first request is
+/// made. Returns the options to use: values trimmed, and an empty endpoint or region dropped (as if
+/// unset). An invalid one is an error.
+fn checked_options(options: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in options {
+        let v = v.trim();
+        let kind = if matches!(
+            k.parse::<AmazonS3ConfigKey>(),
+            Ok(AmazonS3ConfigKey::Endpoint)
+        ) || matches!(k.parse::<AzureConfigKey>(), Ok(AzureConfigKey::Endpoint))
+        {
+            Some("endpoint")
+        } else if matches!(
+            k.parse::<AmazonS3ConfigKey>(),
+            Ok(AmazonS3ConfigKey::Region)
+        ) {
+            Some("region")
+        } else {
+            None
+        };
+        match kind {
+            Some(_) if v.is_empty() => continue,
+            Some("endpoint") => {
+                let ok = Url::parse(v).is_ok_and(|u| {
+                    matches!(u.scheme(), "http" | "https") && u.host_str().is_some()
+                });
+                if !ok {
+                    return Err(format!(
+                        "invalid value for object-store option '{k}': an endpoint must be an \
+                         http(s) URL with a host"
+                    ));
+                }
+            }
+            Some(_) => {
+                if !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                    return Err(format!(
+                        "invalid value for object-store option '{k}': a region has letters, \
+                         digits and '-' only"
+                    ));
+                }
+            }
+            None => {}
+        }
+        out.insert(k.clone(), v.to_string());
+    }
+    Ok(out)
+}
+
 fn build_store(
     scheme: &ObjectStoreScheme,
     url: &Url,
@@ -164,6 +214,7 @@ pub fn engine_for(
     options: &BTreeMap<String, String>,
 ) -> Result<Arc<SharedEngine>, String> {
     let (scheme, kind, authority) = classify(url)?;
+    let options = &checked_options(options)?;
     let key = EngineKey {
         kind,
         authority,
@@ -266,5 +317,47 @@ mod tests {
         assert!(!err.is_empty());
         let err = engine("ftp://user:hunter2@host/file", &o).err().unwrap();
         assert!(!err.contains("hunter2"), "{err}");
+    }
+
+    #[test]
+    fn a_bad_endpoint_or_region_is_an_error_not_a_panic_later() {
+        for endpoint in [
+            "%%%not a url",
+            "https://%%%not a url",
+            "http://",
+            "::::",
+            "ftp://example.com",
+            "example.com",
+        ] {
+            let o = opts(&[("aws_endpoint", endpoint)]);
+            let err = engine("s3://bad-endpoint/k", &o).err().unwrap_or_default();
+            assert!(err.contains("aws_endpoint"), "{endpoint:?}: {err}");
+        }
+        let err = engine("s3://bad-region/k", &opts(&[("aws_region", "us west")]))
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("aws_region"), "{err}");
+    }
+
+    #[test]
+    fn an_empty_endpoint_or_region_is_ignored_and_a_padded_one_is_trimmed() {
+        let a = engine(
+            "s3://pad-test/k",
+            &opts(&[("aws_endpoint", "  "), ("aws_region", "")]),
+        )
+        .unwrap();
+        let b = engine("s3://pad-test/k", &opts(&[])).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        let c = engine(
+            "s3://pad-test2/k",
+            &opts(&[("aws_endpoint", "https://s3.example.com \n")]),
+        )
+        .unwrap();
+        let d = engine(
+            "s3://pad-test2/k",
+            &opts(&[("aws_endpoint", "https://s3.example.com")]),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&c, &d));
     }
 }

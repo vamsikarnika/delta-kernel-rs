@@ -24,3 +24,12 @@ pub unsafe fn free_arrow_stream(ptr: *mut ffi::ArrowArrayStream) {
         unsafe { drop(Box::from_raw(ptr as *mut FFI_ArrowArrayStream)) };
     }
 }
+
+/// The message of a caught panic, for an error string.
+pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_string())
+}
