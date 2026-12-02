@@ -718,8 +718,11 @@ pub(crate) mod tests {
             ])
             .unwrap(),
         );
-        let file = crate::reader::DataFile { meta: meta.clone() };
-        let reader = crate::reader::open_with(&*engine, &file, schema, None, predicate).unwrap();
+        let file = crate::reader::DataFile {
+            meta: meta.clone(),
+            range: None,
+        };
+        let reader = crate::reader::open_with(&engine, &file, schema, None, predicate).unwrap();
         let mut out = vec![];
         for b in reader {
             let b = b.unwrap();
