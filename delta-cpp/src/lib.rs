@@ -1,6 +1,7 @@
 //! cxx bridge that reads one Delta data file, deletion vector applied, as an Arrow C stream.
 
 use std::collections::BTreeMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
 mod filter;
@@ -61,6 +62,12 @@ pub mod ffi {
         /// must pass it to `delta_free_arrow_stream` exactly once.
         fn read(self: &DeltaFileReader) -> Result<*mut ArrowArrayStream>;
 
+        /// Restricts the read to the byte range `[start, start + length)` of the file, the split
+        /// Spark gave the scan: only the row groups that start inside it are read, so the splits
+        /// of one file together read each row exactly once. Call it before `read`. Without it, or
+        /// with `length <= 0` or a range covering the whole file, the whole file is read.
+        fn set_byte_range(self: &mut DeltaFileReader, start: i64, length: i64);
+
         /// How many conjuncts of the pushed filter the reader can use, 0 if none. For diagnostics.
         fn pushed_conjuncts(self: &DeltaFileReader) -> u32;
 
@@ -81,6 +88,10 @@ pub struct DeltaFileReader {
 pub fn new_delta_file_reader(
     ctx: ffi::FfiDeltaScanContext,
 ) -> Result<Box<DeltaFileReader>, String> {
+    guarded("new_delta_file_reader", || new_reader(ctx))
+}
+
+fn new_reader(ctx: ffi::FfiDeltaScanContext) -> Result<Box<DeltaFileReader>, String> {
     guard_no_runtime("new_delta_file_reader")?;
     if ctx.props_keys.len() != ctx.props_values.len() {
         return Err("props_keys / props_values length mismatch".to_string());
@@ -112,23 +123,42 @@ impl DeltaFileReader {
         self.pushed.as_ref().map_or(0, |p| p.conjuncts)
     }
 
+    pub fn set_byte_range(&mut self, start: i64, length: i64) {
+        self.file.set_split(start, length);
+    }
+
     pub fn read(&self) -> Result<*mut ffi::ArrowArrayStream, String> {
-        guard_no_runtime("read")?;
-        let reader = reader::open_with(
-            &*self.engine,
-            &self.file,
-            self.schema.clone(),
-            self.deleted.as_deref(),
-            self.pushed.as_ref().map(|p| p.predicate.clone()),
-        )?;
-        Ok(util::create_raw_pointer_for_record_batch_reader(reader))
+        guarded("read", || {
+            guard_no_runtime("read")?;
+            let reader = reader::open_with(
+                &self.engine,
+                &self.file,
+                self.schema.clone(),
+                self.deleted.as_deref(),
+                self.pushed.as_ref().map(|p| p.predicate.clone()),
+            )?;
+            Ok(util::create_raw_pointer_for_record_batch_reader(reader))
+        })
     }
 }
 
 /// # Safety
 /// `ptr` must come from `read` and be freed exactly once, or be null.
 pub unsafe fn delta_free_arrow_stream(ptr: *mut ffi::ArrowArrayStream) {
-    unsafe { util::free_arrow_stream(ptr) };
+    // A panic must not cross the FFI boundary; there is no caller to report to, so drop it.
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe { util::free_arrow_stream(ptr) }));
+}
+
+/// Runs `f`, turning a panic into an error. A panic that reached the C++ caller would abort the
+/// process; the kernel's executor panics in the calling thread when one of its I/O workers dies
+/// (for example on a request the object store could not build).
+fn guarded<T>(what: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|payload| {
+        Err(format!(
+            "delta-cpp {what}() panicked: {}",
+            util::panic_message(&*payload)
+        ))
+    })
 }
 
 /// `block_on` panics inside a tokio runtime; return an error instead of aborting the process.
@@ -143,3 +173,18 @@ fn guard_no_runtime(what: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_in_an_entry_point_is_an_error() {
+        let err = guarded::<()>("read", || panic!("boom {}", 7)).unwrap_err();
+        assert!(err.contains("read()") && err.contains("boom 7"), "{err}");
+        let err = guarded::<()>("read", || panic!("static")).unwrap_err();
+        assert!(err.contains("static"), "{err}");
+        assert_eq!(guarded("read", || Ok(3)).unwrap(), 3);
+        assert_eq!(guarded::<()>("read", || Err("e".into())).unwrap_err(), "e");
+    }
+}

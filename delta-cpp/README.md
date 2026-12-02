@@ -50,3 +50,15 @@ inside a kept row group are not filtered, so the caller must still apply the rea
   scan's filters to physical names under column mapping.
 - Invalid protobuf bytes are an error; `DeltaFileReader::pushed_conjuncts()` reports how many
   conjuncts were used, for diagnostics.
+
+## Projection and partition columns
+
+`physical_schema_json` is the projection: the kernel reads exactly those columns, in that order,
+and a struct column may list only some of its fields (nested pruning). The output stream has that
+schema. An empty schema (`count(*)`) is allowed and returns zero-column batches that still carry
+the row count.
+
+Partition columns are not in the data files, so they must NOT be listed in
+`physical_schema_json`: the kernel fills a column it cannot find in the file with nulls (right for
+schema evolution, silently wrong for a partition column). The caller supplies partition values
+itself, as it does for hudi-rs, and fills in any column that is absent from the output.
