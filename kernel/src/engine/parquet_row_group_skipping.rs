@@ -1,11 +1,12 @@
 //! An implementation of parquet row group skipping using data skipping predicates over footer
 //! stats.
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use chrono::{DateTime, Days};
 use delta_kernel_derive::internal_api;
-use tracing::trace;
+use tracing::{debug, trace};
 
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
 use crate::arrow::datatypes::DataType as ArrowDataType;
@@ -43,6 +44,19 @@ pub(crate) trait ParquetRowGroupSkipping {
     fn with_row_group_filter(
         self,
         predicate: &Predicate,
+        row_indexes: Option<&mut RowIndexBuilder>,
+    ) -> Self;
+
+    /// Reads only the row groups that START inside `byte_range` (a Spark-style file split), and of
+    /// those only the ones whose stats do not rule out `predicate`, if given. A row group belongs
+    /// to exactly one split of a file: the one holding the first byte of its first column chunk.
+    ///
+    /// If a [`RowIndexBuilder`] is provided, it is updated to the row groups that were kept, so
+    /// row indexes are still positions in the whole file.
+    fn with_row_groups_in_byte_range(
+        self,
+        byte_range: Range<u64>,
+        predicate: Option<&Predicate>,
         row_indexes: Option<&mut RowIndexBuilder>,
     ) -> Self;
 
@@ -84,6 +98,31 @@ impl<T> ParquetRowGroupSkipping for ArrowReaderBuilder<T> {
             })
             .collect();
         trace!("with_row_group_filter({predicate:#?}) = {ordinals:?})");
+        if let Some(row_indexes) = row_indexes {
+            row_indexes.select_row_groups(&ordinals);
+        }
+        self.with_row_groups(ordinals)
+    }
+
+    fn with_row_groups_in_byte_range(
+        self,
+        byte_range: Range<u64>,
+        predicate: Option<&Predicate>,
+        row_indexes: Option<&mut RowIndexBuilder>,
+    ) -> Self {
+        let ordinals: Vec<_> = self
+            .metadata()
+            .row_groups()
+            .iter()
+            .enumerate()
+            .filter_map(|(ordinal, row_group)| {
+                let start = row_group.columns().first()?.byte_range().0;
+                (byte_range.contains(&start)
+                    && predicate.is_none_or(|p| RowGroupFilter::apply(row_group, p)))
+                .then_some(ordinal)
+            })
+            .collect();
+        debug!("with_row_groups_in_byte_range({byte_range:?}) = {ordinals:?})");
         if let Some(row_indexes) = row_indexes {
             row_indexes.select_row_groups(&ordinals);
         }

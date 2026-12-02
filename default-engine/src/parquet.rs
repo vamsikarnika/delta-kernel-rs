@@ -266,6 +266,39 @@ impl<E: TaskExecutor> DefaultParquetHandler<E> {
             .await?;
         super::build_add_file_metadata(file_metadata, write_context)
     }
+
+    /// Reads one file, restricted to the row groups that start inside `byte_range` (a Spark-style
+    /// file split), and to those that survive `predicate`'s stats, if given. Every row group of a
+    /// file belongs to exactly one of a set of consecutive, non-overlapping ranges covering it.
+    pub fn read_parquet_file_range(
+        &self,
+        file: &FileMeta,
+        physical_schema: SchemaRef,
+        predicate: Option<PredicateRef>,
+        byte_range: std::ops::Range<u64>,
+    ) -> KernelResult<FileDataReadResultIterator> {
+        let store = self.store.clone();
+        let batch_size = self.batch_size.get();
+        let file = file.clone();
+        let future = async move {
+            let stream = open_parquet_file(
+                store,
+                physical_schema,
+                predicate,
+                None,
+                batch_size,
+                file,
+                Some(byte_range),
+            )
+            .await?;
+            let stream: BoxStream<'static, KernelResult<Box<dyn EngineData>>> =
+                Box::pin(stream.map_ok(|batch| -> Box<dyn EngineData> {
+                    Box::new(ArrowEngineData::new(batch))
+                }));
+            Ok(stream)
+        };
+        super::stream_future_to_cancellable_iter(self.task_executor.clone(), future, None)
+    }
 }
 
 /// Internal async implementation of read_parquet_files
@@ -308,7 +341,9 @@ async fn read_parquet_files_impl(
         let store = store.clone();
         let schema = physical_schema.clone();
         let predicate = predicate.clone();
-        async move { open_parquet_file(store, schema, predicate, None, batch_size, file).await }
+        async move {
+            open_parquet_file(store, schema, predicate, None, batch_size, file, None).await
+        }
     });
     // create a stream from that iterator which buffers up to `buffer_size` futures at a time
     let result_stream = stream::iter(file_futures)
@@ -458,6 +493,7 @@ async fn open_parquet_file(
     limit: Option<usize>,
     batch_size: usize,
     file_meta: FileMeta,
+    byte_range: Option<std::ops::Range<u64>>,
 ) -> KernelResult<BoxStream<'static, KernelResult<RecordBatch>>> {
     let file_location = file_meta.location.to_string();
     let path = Path::from_url_path(file_meta.location.path())?;
@@ -497,8 +533,18 @@ async fn open_parquet_file(
 
     let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, metadata)
         .fold_with(mask, ParquetRecordBatchStreamBuilder::with_projection)
-        .fold_with(predicate, |builder, predicate| {
-            builder.with_row_group_filter(predicate.as_ref(), row_indexes.as_mut())
+        .fold_with(Some((byte_range, predicate)), |builder, (range, predicate)| match range {
+            Some(range) => builder.with_row_groups_in_byte_range(
+                range,
+                predicate.as_deref(),
+                row_indexes.as_mut(),
+            ),
+            None => match predicate {
+                Some(predicate) => {
+                    builder.with_row_group_filter(predicate.as_ref(), row_indexes.as_mut())
+                }
+                None => builder,
+            },
         })
         .fold_with(limit, ParquetRecordBatchStreamBuilder::with_limit)
         .with_batch_size(batch_size);
@@ -762,6 +808,7 @@ mod tests {
             None,
             DEFAULT_BATCH_SIZE,
             file_meta,
+            None,
         )
         .await
         .unwrap();
@@ -846,6 +893,7 @@ mod tests {
             None,
             DEFAULT_BATCH_SIZE,
             file_meta,
+            None,
         )
         .await
         .unwrap();
