@@ -20,16 +20,19 @@ use delta_kernel::expressions::ColumnName;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{DynObjectStore, ObjectStoreExt as _};
 use delta_kernel::parquet::arrow::arrow_reader::{
-    ArrowReaderMetadata, ParquetRecordBatchReaderBuilder,
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
 };
 #[cfg(test)]
 use delta_kernel::parquet::arrow::arrow_writer::ArrowWriter;
 #[allow(deprecated)]
 use delta_kernel::parquet::arrow::async_reader::ParquetObjectReader;
-use delta_kernel::parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
+use delta_kernel::parquet::arrow::async_reader::{
+    AsyncFileReader, ParquetRecordBatchStreamBuilder,
+};
 use delta_kernel::parquet::arrow::async_writer::AsyncArrowWriter;
 #[allow(deprecated)]
 use delta_kernel::parquet::arrow::async_writer::ParquetObjectWriter;
+use delta_kernel::parquet::errors::Result as ParquetResult;
 use delta_kernel::schema::{SchemaRef, StructType};
 use delta_kernel::transaction::BoundWriteContext;
 use delta_kernel::{
@@ -37,6 +40,7 @@ use delta_kernel::{
     FoldWithOption as _, KernelError, KernelResult, KernelResultIterator, ParquetFooter,
     ParquetHandler, PredicateRef,
 };
+use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use uuid::Uuid;
@@ -268,14 +272,17 @@ impl<E: TaskExecutor> DefaultParquetHandler<E> {
     }
 
     /// Reads one file, restricted to the row groups that start inside `byte_range` (a Spark-style
-    /// file split), and to those that survive `predicate`'s stats, if given. Every row group of a
+    /// file split) when given, and to those that survive `predicate`'s stats. Every row group of a
     /// file belongs to exactly one of a set of consecutive, non-overlapping ranges covering it.
+    ///
+    /// `read_ahead` makes the read keep working while the caller consumes: see [`ReadAhead`].
     pub fn read_parquet_file_range(
         &self,
         file: &FileMeta,
         physical_schema: SchemaRef,
         predicate: Option<PredicateRef>,
-        byte_range: std::ops::Range<u64>,
+        byte_range: Option<std::ops::Range<u64>>,
+        read_ahead: ReadAhead,
     ) -> KernelResult<FileDataReadResultIterator> {
         let store = self.store.clone();
         let batch_size = self.batch_size.get();
@@ -288,14 +295,19 @@ impl<E: TaskExecutor> DefaultParquetHandler<E> {
                 None,
                 batch_size,
                 file,
-                Some(byte_range),
+                byte_range,
+                read_ahead.next_row_group,
             )
             .await?;
             let stream: BoxStream<'static, KernelResult<Box<dyn EngineData>>> =
                 Box::pin(stream.map_ok(|batch| -> Box<dyn EngineData> {
                     Box::new(ArrowEngineData::new(batch))
                 }));
-            Ok(stream)
+            Ok(if read_ahead.batches > 0 {
+                produce_in_background(stream, read_ahead.batches)
+            } else {
+                stream
+            })
         };
         super::stream_future_to_cancellable_iter(self.task_executor.clone(), future, None)
     }
@@ -342,7 +354,10 @@ async fn read_parquet_files_impl(
         let schema = physical_schema.clone();
         let predicate = predicate.clone();
         async move {
-            open_parquet_file(store, schema, predicate, None, batch_size, file, None).await
+            open_parquet_file(
+                store, schema, predicate, None, batch_size, file, None, false,
+            )
+            .await
         }
     });
     // create a stream from that iterator which buffers up to `buffer_size` futures at a time
@@ -494,10 +509,12 @@ async fn open_parquet_file(
     batch_size: usize,
     file_meta: FileMeta,
     byte_range: Option<std::ops::Range<u64>>,
+    read_ahead: bool,
 ) -> KernelResult<BoxStream<'static, KernelResult<RecordBatch>>> {
     let file_location = file_meta.location.to_string();
     let path = Path::from_url_path(file_meta.location.path())?;
 
+    let read_ahead_source = read_ahead.then(|| (store.clone(), path.clone()));
     #[allow(deprecated)]
     let mut reader = {
         use delta_kernel::object_store::ObjectStoreScheme;
@@ -527,25 +544,39 @@ async fn open_parquet_file(
 
     let metadata = ArrowReaderMetadata::load_async(&mut reader, reader_options()).await?;
     let (requested_ordering, mask) = parquet_read_plan(&table_schema, &metadata)?;
+    let reader: Box<dyn AsyncFileReader> = match read_ahead_source {
+        Some((store, path)) => Box::new(ReadAheadReader {
+            inner: reader,
+            store,
+            path,
+            metadata: metadata.metadata().clone(),
+            end: byte_range.as_ref().map_or(u64::MAX, |r| r.end),
+            pending: None,
+        }),
+        None => Box::new(reader),
+    };
 
     let mut row_indexes = ordering_needs_row_indexes(&requested_ordering)
         .then(|| RowIndexBuilder::new(metadata.metadata().row_groups()));
 
     let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, metadata)
         .fold_with(mask, ParquetRecordBatchStreamBuilder::with_projection)
-        .fold_with(Some((byte_range, predicate)), |builder, (range, predicate)| match range {
-            Some(range) => builder.with_row_groups_in_byte_range(
-                range,
-                predicate.as_deref(),
-                row_indexes.as_mut(),
-            ),
-            None => match predicate {
-                Some(predicate) => {
-                    builder.with_row_group_filter(predicate.as_ref(), row_indexes.as_mut())
-                }
-                None => builder,
+        .fold_with(
+            Some((byte_range, predicate)),
+            |builder, (range, predicate)| match range {
+                Some(range) => builder.with_row_groups_in_byte_range(
+                    range,
+                    predicate.as_deref(),
+                    row_indexes.as_mut(),
+                ),
+                None => match predicate {
+                    Some(predicate) => {
+                        builder.with_row_group_filter(predicate.as_ref(), row_indexes.as_mut())
+                    }
+                    None => builder,
+                },
             },
-        })
+        )
         .fold_with(limit, ParquetRecordBatchStreamBuilder::with_limit)
         .with_batch_size(batch_size);
 
@@ -563,6 +594,157 @@ async fn open_parquet_file(
         .map(Into::into)
     });
     Ok(stream.boxed())
+}
+
+/// How far a single-file read works ahead of its consumer. The default reads strictly on demand.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadAhead {
+    /// Fetch the column chunks of the next row group while the current one is decoded and
+    /// consumed. Costs one extra compressed row group of memory per open read, and a wasted fetch
+    /// when a predicate skips that row group.
+    pub next_row_group: bool,
+    /// Decode in a background task, up to this many batches ahead of the consumer; 0 decodes only
+    /// when the consumer asks.
+    pub batches: usize,
+}
+
+/// Runs `stream` in a background task that fills a queue of `capacity` items, so decoding goes on
+/// while the consumer works. Dropping the returned stream stops the task. A panic in the task
+/// ends the stream with an error, never with a silently short result.
+fn produce_in_background(
+    mut stream: BoxStream<'static, KernelResult<Box<dyn EngineData>>>,
+    capacity: usize,
+) -> BoxStream<'static, KernelResult<Box<dyn EngineData>>> {
+    use futures::{FutureExt as _, SinkExt as _};
+    let (mut tx, rx) = futures::channel::mpsc::channel(capacity);
+    let mut on_panic = tx.clone();
+    tokio::spawn(async move {
+        let run = async move {
+            while let Some(item) = stream.next().await {
+                if tx.send(item).await.is_err() {
+                    break; // the consumer is gone
+                }
+            }
+        };
+        if std::panic::AssertUnwindSafe(run)
+            .catch_unwind()
+            .await
+            .is_err()
+        {
+            let _ = on_panic
+                .send(Err(KernelError::generic(
+                    "parquet read-ahead task panicked",
+                )))
+                .await;
+        }
+    });
+    rx.boxed()
+}
+
+/// Aborts the task when dropped, so an unused prefetch stops.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// A [`ParquetObjectReader`] that, once it has fetched the column chunks of one row group, starts
+/// fetching the same columns of the next row group in the background, so the network works while
+/// the current row group is decoded and consumed.
+///
+/// The prefetch only applies to requests that are exactly one whole column chunk per column (what
+/// the stream asks for when it reads a row group without a row selection). Any other request is
+/// served as before. A prefetch that is not asked for next is dropped.
+#[allow(deprecated)]
+struct ReadAheadReader {
+    inner: ParquetObjectReader,
+    store: Arc<DynObjectStore>,
+    path: Path,
+    metadata: Arc<delta_kernel::parquet::file::metadata::ParquetMetaData>,
+    /// Row groups that start at or after this offset belong to another split: do not prefetch.
+    end: u64,
+    pending: Option<(
+        Vec<Range<u64>>,
+        AbortOnDrop<delta_kernel::parquet::errors::Result<Vec<bytes::Bytes>>>,
+    )>,
+}
+
+#[allow(deprecated)]
+impl ReadAheadReader {
+    /// The same columns of the row group after the one `ranges` reads, if `ranges` is a set of
+    /// whole column chunks of one row group and the next row group belongs to this read.
+    fn next_ranges(&self, ranges: &[Range<u64>]) -> Option<Vec<Range<u64>>> {
+        let chunk = |c: &delta_kernel::parquet::file::metadata::ColumnChunkMetaData| {
+            let (start, len) = c.byte_range();
+            start..start + len
+        };
+        let first = ranges.first()?;
+        let groups = self.metadata.row_groups();
+        let (at, group) = groups
+            .iter()
+            .enumerate()
+            .find(|(_, g)| g.columns().iter().any(|c| chunk(c) == *first))?;
+        let next = groups.get(at + 1)?;
+        if chunk(next.columns().first()?).start >= self.end {
+            return None;
+        }
+        ranges
+            .iter()
+            .map(|r| {
+                let column = group.columns().iter().position(|c| chunk(c) == *r)?;
+                Some(chunk(&next.columns()[column]))
+            })
+            .collect()
+    }
+}
+
+#[allow(deprecated)]
+impl AsyncFileReader for ReadAheadReader {
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<bytes::Bytes>> {
+        self.inner.get_bytes(range)
+    }
+
+    fn get_byte_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, ParquetResult<Vec<bytes::Bytes>>> {
+        Box::pin(async move {
+            let got = match self.pending.take() {
+                Some((asked, mut task)) if asked == ranges => match (&mut task.0).await {
+                    Ok(fetched) => fetched?,
+                    Err(e) => {
+                        return Err(delta_kernel::parquet::errors::ParquetError::General(
+                            format!("read-ahead fetch failed: {e}"),
+                        ))
+                    }
+                },
+                // Not what was prefetched (a row group was skipped): drop it and fetch.
+                _ => self.inner.get_byte_ranges(ranges.clone()).await?,
+            };
+            if let Some(next) = self.next_ranges(&ranges) {
+                let store = self.store.clone();
+                let path = self.path.clone();
+                let wanted = next.clone();
+                let task = tokio::spawn(async move {
+                    store.get_ranges(&path, &wanted).await.map_err(|e| {
+                        delta_kernel::parquet::errors::ParquetError::External(Box::new(e))
+                    })
+                });
+                self.pending = Some((next, AbortOnDrop(task)));
+            }
+            Ok(got)
+        })
+    }
+
+    fn get_metadata<'a>(
+        &'a mut self,
+        options: Option<&'a ArrowReaderOptions>,
+    ) -> BoxFuture<'a, ParquetResult<Arc<delta_kernel::parquet::file::metadata::ParquetMetaData>>>
+    {
+        self.inner.get_metadata(options)
+    }
 }
 
 /// Implements [`FileOpener`] for a opening a parquet file from a presigned URL
@@ -809,6 +991,7 @@ mod tests {
             DEFAULT_BATCH_SIZE,
             file_meta,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -894,6 +1077,7 @@ mod tests {
             DEFAULT_BATCH_SIZE,
             file_meta,
             None,
+            false,
         )
         .await
         .unwrap();

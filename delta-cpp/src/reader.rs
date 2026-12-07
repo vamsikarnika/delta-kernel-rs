@@ -378,19 +378,16 @@ pub fn open_with(
         )
     };
     let whole_file = predicate.is_none() && file.range.is_none();
-    let batches = match &file.range {
-        Some(range) => engine.default_parquet_handler().read_parquet_file_range(
+    // Always through the single-file path: it is the one that can read ahead.
+    let batches = engine
+        .default_parquet_handler()
+        .read_parquet_file_range(
             &file.meta,
             read_schema,
             predicate,
-            range.clone(),
-        ),
-        None => engine.parquet_handler().read_parquet_files(
-            std::slice::from_ref(&file.meta),
-            read_schema,
-            predicate,
-        ),
-    }
+            file.range.clone(),
+            crate::store::read_ahead(),
+        )
     .map_err(|e| format!("open parquet: {e}"))?;
     Ok(LiveRows {
         batches,
@@ -771,4 +768,130 @@ mod tests {
         );
         assert!(rows.next().is_none(), "the stream ends after the error");
     }
+
+    /// A file of `groups` row groups of 4 rows each, and its metadata.
+    fn many_row_groups(groups: i32) -> (std::path::PathBuf, FileMeta) {
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("delta-cpp-ra-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ra.parquet");
+        let col = Int32Array::from((0..groups * 4).collect::<Vec<_>>());
+        let batch = RecordBatch::try_from_iter([("v", Arc::new(col) as _)]).unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(4))
+            .build();
+        let mut w = ArrowWriter::try_new(
+            std::fs::File::create(&path).unwrap(),
+            batch.schema(),
+            Some(props),
+        )
+        .unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        let meta = FileMeta {
+            location: Url::from_file_path(&path).unwrap(),
+            last_modified: 0,
+            size: std::fs::metadata(&path).unwrap().len(),
+        };
+        (dir, meta)
+    }
+
+    /// Reads every row of `meta` from a store that takes `latency` per request, spending
+    /// `consume` on each batch like a slow consumer. Returns the values and the elapsed time.
+    fn timed_read(
+        meta: &FileMeta,
+        latency: std::time::Duration,
+        consume: std::time::Duration,
+        range: Option<std::ops::Range<u64>>,
+        ahead: delta_kernel_default_engine::parquet::ReadAhead,
+    ) -> (Vec<i32>, std::time::Duration) {
+        use delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
+        use delta_kernel_default_engine::DefaultEngineBuilder;
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        // An in-memory copy: the throttle wrapper cannot wrap the local file system.
+        let memory = object_store::memory::InMemory::new();
+        let location = object_store::path::Path::from_url_path(meta.location.path()).unwrap();
+        let bytes = std::fs::read(meta.location.to_file_path().unwrap()).unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(object_store::ObjectStoreExt::put(
+                &memory,
+                &location,
+                bytes.into(),
+            ))
+            .unwrap();
+        let store = ThrottledStore::new(
+            memory,
+            ThrottleConfig {
+                wait_get_per_call: latency,
+                ..Default::default()
+            },
+        );
+        let engine = DefaultEngineBuilder::new(Arc::new(store))
+            .with_task_executor(Arc::new(
+                TokioMultiThreadExecutor::new_owned_runtime(Some(2), None).unwrap(),
+            ))
+            .build();
+        let schema = parse_schema(
+            r#"{"type":"struct","fields":[{"name":"v","type":"integer","nullable":true,"metadata":{}}]}"#,
+        )
+        .unwrap();
+        let start = std::time::Instant::now();
+        let batches = engine
+            .default_parquet_handler()
+            .read_parquet_file_range(meta, schema, None, range, ahead)
+            .unwrap();
+        let mut values = Vec::new();
+        for batch in batches {
+            let batch = batch.unwrap();
+            let batch = ArrowEngineData::try_from_engine_data(batch).unwrap();
+            let col = batch.record_batch().column(0);
+            values.extend(col.as_any().downcast_ref::<Int32Array>().unwrap().values());
+            std::thread::sleep(consume);
+        }
+        (values, start.elapsed())
+    }
+
+    #[test]
+    fn reading_ahead_returns_the_same_rows_and_overlaps_the_fetches() {
+        use delta_kernel_default_engine::parquet::ReadAhead;
+        let (dir, meta) = many_row_groups(8);
+        let wait = std::time::Duration::from_millis(60);
+        let off = ReadAhead::default();
+        let (rows_off, t_off) = timed_read(&meta, wait, wait, None, off);
+        let rg_only = ReadAhead { next_row_group: true, batches: 0 };
+        let (rows_rg, t_rg) = timed_read(&meta, wait, wait, None, rg_only);
+        let both = ReadAhead { next_row_group: true, batches: 4 };
+        let (rows_both, t_both) = timed_read(&meta, wait, wait, None, both);
+        eprintln!("on demand {t_off:?}, row group ahead {t_rg:?}, both {t_both:?}");
+        let expected: Vec<i32> = (0..32).collect();
+        assert_eq!(rows_off, expected);
+        assert_eq!(rows_rg, expected);
+        assert_eq!(rows_both, expected);
+        // Each row group costs one fetch and one batch of consuming: on demand adds them up,
+        // reading ahead overlaps them.
+        assert!(t_rg < t_off.mul_f64(0.8), "off {t_off:?}, row group ahead {t_rg:?}");
+        assert!(t_both < t_off.mul_f64(0.8), "off {t_off:?}, both {t_both:?}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn reading_ahead_stays_inside_the_split() {
+        use delta_kernel_default_engine::parquet::ReadAhead;
+        let (dir, meta) = many_row_groups(8);
+        let none = std::time::Duration::ZERO;
+        let ahead = ReadAhead { next_row_group: true, batches: 4 };
+        let half = meta.size / 2;
+        let (first, _) = timed_read(&meta, none, none, Some(0..half), ahead);
+        let (second, _) = timed_read(&meta, none, none, Some(half..meta.size), ahead);
+        let mut all = first.clone();
+        all.extend(&second);
+        assert_eq!(all, (0..32).collect::<Vec<i32>>(), "{first:?} {second:?}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
 }

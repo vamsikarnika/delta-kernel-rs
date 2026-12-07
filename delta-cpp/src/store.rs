@@ -31,6 +31,27 @@ pub type SharedEngine = DefaultEngine<TokioMultiThreadExecutor>;
 /// Environment variable that sets the number of worker threads shared by every engine.
 pub const WORKER_THREADS_ENV: &str = "DELTA_CPP_WORKER_THREADS";
 
+/// Environment variable: how many batches a read decodes ahead of the consumer (default 8, 0 = on
+/// demand only).
+pub const READ_AHEAD_BATCHES_ENV: &str = "DELTA_CPP_READ_AHEAD_BATCHES";
+
+/// Environment variable: set to `0` or `false` to stop a read fetching the next row group while the
+/// current one is consumed (on by default).
+pub const READ_AHEAD_ROW_GROUP_ENV: &str = "DELTA_CPP_READ_AHEAD_ROW_GROUP";
+
+/// How far reads work ahead of their consumer, from the environment.
+pub fn read_ahead() -> delta_kernel_default_engine::parquet::ReadAhead {
+    delta_kernel_default_engine::parquet::ReadAhead {
+        next_row_group: std::env::var(READ_AHEAD_ROW_GROUP_ENV)
+            .map(|v| !matches!(v.trim(), "0" | "false" | "FALSE" | "off"))
+            .unwrap_or(true),
+        batches: std::env::var(READ_AHEAD_BATCHES_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(8),
+    }
+}
+
 /// One executor for every engine. Its worker threads do the I/O and the Parquet decode, so the
 /// calling (Velox) threads only wait for results. Defaults to 4 workers or the number of cores,
 /// whichever is smaller.
@@ -155,12 +176,36 @@ fn checked_options(options: &BTreeMap<String, String>) -> Result<BTreeMap<String
     Ok(out)
 }
 
+/// Option keys that none of the S3, GCS and Azure builders know, so a typo does not go unnoticed.
+fn unrecognised_keys(options: &BTreeMap<String, String>) -> Vec<&str> {
+    options
+        .keys()
+        .map(String::as_str)
+        .filter(|k| {
+            k.parse::<AmazonS3ConfigKey>().is_err()
+                && k.parse::<GoogleConfigKey>().is_err()
+                && k.parse::<AzureConfigKey>().is_err()
+        })
+        .collect()
+}
+
 fn build_store(
     scheme: &ObjectStoreScheme,
     url: &Url,
     options: &BTreeMap<String, String>,
 ) -> Result<Arc<dyn ObjectStore>, String> {
     let err = |e: object_store::Error| format!("cannot open {}: {e}", redact(url));
+    let unknown = unrecognised_keys(options);
+    if !unknown.is_empty()
+        && !matches!(scheme, ObjectStoreScheme::Local | ObjectStoreScheme::Memory)
+    {
+        // Keys only: the values may be credentials. Engines are cached, so this prints once per
+        // store and option set.
+        eprintln!(
+            "delta-cpp: ignoring object-store options no store recognises: {}",
+            unknown.join(", ")
+        );
+    }
     // Options a store does not recognise are ignored, so one options map can serve every store.
     Ok(match scheme {
         ObjectStoreScheme::Local => Arc::new(LocalFileSystem::new()),
@@ -359,5 +404,19 @@ mod tests {
         )
         .unwrap();
         assert!(Arc::ptr_eq(&c, &d));
+    }
+
+    #[test]
+    fn a_misspelt_option_key_is_reported_and_real_ones_are_not() {
+        let options: BTreeMap<String, String> = [
+            ("aws_region", "us-east-1"),
+            ("azure_storage_account_name", "a"),
+            ("google_service_account", "g"),
+            ("aws_regoin", "us-east-1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert_eq!(unrecognised_keys(&options), vec!["aws_regoin"]);
     }
 }
