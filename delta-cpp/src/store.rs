@@ -39,17 +39,26 @@ pub const READ_AHEAD_BATCHES_ENV: &str = "DELTA_CPP_READ_AHEAD_BATCHES";
 /// current one is consumed (on by default).
 pub const READ_AHEAD_ROW_GROUP_ENV: &str = "DELTA_CPP_READ_AHEAD_ROW_GROUP";
 
-/// How far reads work ahead of their consumer, from the environment.
+/// How far reads work ahead of their consumer, from the environment. The effective settings are
+/// printed once, on first use, so a run shows what was really in force.
 pub fn read_ahead() -> delta_kernel_default_engine::parquet::ReadAhead {
-    delta_kernel_default_engine::parquet::ReadAhead {
-        next_row_group: std::env::var(READ_AHEAD_ROW_GROUP_ENV)
-            .map(|v| !matches!(v.trim(), "0" | "false" | "FALSE" | "off"))
-            .unwrap_or(true),
-        batches: std::env::var(READ_AHEAD_BATCHES_ENV)
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(8),
-    }
+    static SETTINGS: OnceLock<delta_kernel_default_engine::parquet::ReadAhead> = OnceLock::new();
+    *SETTINGS.get_or_init(|| {
+        let settings = delta_kernel_default_engine::parquet::ReadAhead {
+            next_row_group: std::env::var(READ_AHEAD_ROW_GROUP_ENV)
+                .map(|v| !matches!(v.trim(), "0" | "false" | "FALSE" | "off"))
+                .unwrap_or(true),
+            batches: std::env::var(READ_AHEAD_BATCHES_ENV)
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(8),
+        };
+        eprintln!(
+            "delta-cpp: read-ahead next_row_group={} batches={}",
+            settings.next_row_group, settings.batches
+        );
+        settings
+    })
 }
 
 /// One executor for every engine. Its worker threads do the I/O and the Parquet decode, so the
