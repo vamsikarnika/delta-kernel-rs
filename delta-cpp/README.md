@@ -39,6 +39,9 @@ including DVs packed into one file and a DV in a different bucket, through each 
 (filter, base schema, function table). The reader lowers what it supports to a kernel `Predicate`,
 and the kernel uses it to skip Parquet row groups from footer statistics. It is a hint only: rows
 inside a kept row group are not filtered, so the caller must still apply the real filter.
+Bytes that do not decode as a Substrait `ExtendedExpression` (for example a newer Substrait than
+this build reads) are not an error either: the file is read without pushdown, and the first time
+that happens in a process a line is written to stderr.
 
 - Supported: `=`, `!=`, `<`, `<=`, `>`, `>=`, `is null`, `is not null`, `and`, `or`, `not`, `IN`,
   over top-level boolean, integral, string and date columns with literals of the same kind.

@@ -306,7 +306,8 @@ fn pushed_filter_and_dv_work_together_through_the_bridge() {
     );
     let mut c = ctx("", "");
     c.substrait_filter_bytes = vec![1, 2, 3];
-    assert!(new_delta_file_reader(c).is_err());
+    // Bytes that do not decode are a hint that could not be used, not a failed read.
+    assert_eq!(new_delta_file_reader(c).unwrap().pushed_conjuncts(), 0);
 }
 
 // ---- Projection ------------------------------------------------------------------------------

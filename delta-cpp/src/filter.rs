@@ -286,6 +286,16 @@ impl Cx<'_> {
     fn operand(&self, e: &SExpr) -> Option<Operand> {
         match e.rex_type.as_ref()? {
             RexType::Selection(fr) => {
+                // Only a reference into the base schema is a column of this file. Gluten leaves
+                // the root type unset, which Substrait reads as the base schema; an outer
+                // reference or the field of another expression is some other value, and lowering
+                // it to the column with the same index would filter on the wrong stats.
+                if !matches!(
+                    fr.root_type,
+                    None | Some(field_reference::RootType::RootReference(_))
+                ) {
+                    return None;
+                }
                 let field_reference::ReferenceType::DirectReference(seg) =
                     fr.reference_type.as_ref()?
                 else {
@@ -331,6 +341,17 @@ impl Cx<'_> {
         let DataType::Primitive(ty) = self.column(name)? else {
             return None;
         };
+        // Row group stats order strings by their bytes. A column with a collation (Spark 4.x:
+        // `UTF8_LCASE`, ...) compares by another order, so a row group the byte order rules out
+        // can still hold a match, and Velox would never see it.
+        if matches!(ty, PrimitiveType::String)
+            && self
+                .schema
+                .field(name)
+                .is_some_and(|f| f.metadata().contains_key("__COLLATIONS"))
+        {
+            return None;
+        }
         let value: Scalar = match (ty, lit) {
             (PrimitiveType::Boolean, Lit::Bool(b)) => b.into(),
             (PrimitiveType::Byte, Lit::Int(v)) => i8::try_from(v).ok()?.into(),
@@ -392,7 +413,11 @@ pub(crate) mod tests {
     ];
 
     fn anchor(name: &str) -> u32 {
-        FUNCTIONS.iter().position(|f| f.starts_with(name)).unwrap() as u32
+        // The name up to the ':' of the signature, exactly: `not` is not `not_equal`.
+        FUNCTIONS
+            .iter()
+            .position(|f| f.split(':').next() == Some(name))
+            .unwrap() as u32
     }
 
     fn e(rex: RexType) -> SExpr {
@@ -649,6 +674,106 @@ pub(crate) mod tests {
         assert!(top_level_names(&bad).is_none());
     }
 
+    #[test]
+    fn a_lowered_filter_that_skips_groups_keeps_dv_positions_true() {
+        let (dir, meta) = write_file();
+        // `a > 5` rules out group 0 (a <= 3), so the first batch read starts at position 4.
+        let gt5 = lower(
+            &bytes(&["a", "s"], call("gt", vec![col(0), i32_(5)])),
+            &schema(),
+        )
+        .unwrap()
+        .unwrap();
+        // Deleted: one row in the skipped group (2), and one in each group that is read (7 is the
+        // last row of group 1, 13 is the second row of group 3).
+        let deleted = [2u64, 7, 13];
+        let read = read_positions_with(&meta, Some(gt5.predicate.clone()), Some(&deleted));
+        let unfiltered = read_positions_with(&meta, Some(gt5.predicate), None);
+        assert!(!unfiltered.is_empty() && !unfiltered.contains(&0));
+        // Exactly the deleted rows are gone from what was read, and no other row is.
+        let expected: Vec<usize> = unfiltered
+            .iter()
+            .copied()
+            .filter(|p| !deleted.contains(&(*p as u64)))
+            .collect();
+        assert_eq!(read, expected);
+        assert!(
+            unfiltered.contains(&7) && unfiltered.contains(&13),
+            "{unfiltered:?}"
+        );
+        assert!(!read.contains(&7) && !read.contains(&13), "{read:?}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn only_a_reference_into_the_base_schema_is_a_column() {
+        let with_root = |root| {
+            let mut c = col(0);
+            if let Some(RexType::Selection(fr)) = c.rex_type.as_mut() {
+                fr.root_type = root;
+            }
+            c
+        };
+        let gt = |c| lowered(call("gt", vec![c, i32_(5)]));
+        // Gluten sets no root type; the base schema is spelled out in the tests' own builder.
+        assert!(gt(with_root(None)).is_some());
+        assert!(gt(with_root(Some(RootType::RootReference(Default::default())))).is_some());
+        // An outer reference, or the field of another expression, is not column 0 of this file.
+        assert!(
+            gt(with_root(Some(
+                RootType::OuterReference(Default::default())
+            )))
+            .is_none()
+        );
+        assert!(gt(with_root(Some(RootType::Expression(Box::default())))).is_none());
+    }
+
+    #[test]
+    fn a_collated_string_column_is_not_pushed() {
+        let collated = Arc::new(
+            StructType::try_new([
+                StructField::nullable("a", DataType::INTEGER),
+                StructField::nullable("s", DataType::STRING)
+                    .with_metadata([("__COLLATIONS", r#"{"s":"SPARK.UTF8_LCASE"}"#)]),
+            ])
+            .unwrap(),
+        );
+        let on = |schema: &SchemaRef, c| {
+            lower(
+                &bytes(&["a", "s"], call("equal", vec![c, s_("ABC")])),
+                schema,
+            )
+            .unwrap()
+        };
+        assert!(on(&schema(), col(1)).is_some(), "a plain string is pushed");
+        assert!(on(&collated, col(1)).is_none(), "a collated string is not");
+        // Other columns of the same schema still are.
+        let a = lower(
+            &bytes(&["a", "s"], call("gt", vec![col(0), i32_(5)])),
+            &collated,
+        )
+        .unwrap();
+        assert!(a.is_some());
+    }
+
+    #[test]
+    fn not_is_lowered_and_keeps_every_matching_row() {
+        let (dir, meta) = write_file();
+        let gt5 = || call("gt", vec![col(0), i32_(5)]);
+        // `not` is a one-argument call; it must resolve to the `not` function, not `not_equal`.
+        let p = lowered(call("not", vec![gt5()])).expect("not(a > 5) is pushed");
+        assert_eq!(p.conjuncts, 1);
+        let pushed = lower(&bytes(&["a", "s"], call("not", vec![gt5()])), &schema())
+            .unwrap()
+            .unwrap();
+        let read = read_positions(&meta, Some(pushed.predicate));
+        // Rows with a <= 5 match; a null does not (NOT NULL is NULL).
+        for pos in 0..=5 {
+            assert!(read.contains(&pos), "row {pos} was dropped: {read:?}");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     // ---- Skipping row groups, against a real file --------------------------------------------
 
     /// Four rows per row group. `a` and `s` have nulls; a whole group of `a` is null.
@@ -680,7 +805,10 @@ pub(crate) mod tests {
     fn write_file() -> (std::path::PathBuf, FileMeta) {
         use parquet::arrow::ArrowWriter;
         use parquet::file::properties::WriterProperties;
-        let dir = std::env::temp_dir().join(format!("delta-cpp-filter-{}", std::process::id()));
+        // One directory per call: tests run in parallel and each removes its own.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("delta-cpp-filter-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("f.parquet");
         let batch = RecordBatch::try_from_iter([
@@ -710,6 +838,15 @@ pub(crate) mod tests {
 
     /// Rows read (as their position in `A`) under `predicate`.
     fn read_positions(meta: &FileMeta, predicate: Option<PredicateRef>) -> Vec<usize> {
+        read_positions_with(meta, predicate, None)
+    }
+
+    /// The same, with the file's deleted positions applied.
+    fn read_positions_with(
+        meta: &FileMeta,
+        predicate: Option<PredicateRef>,
+        deleted: Option<&[u64]>,
+    ) -> Vec<usize> {
         let engine = crate::store::engine_for(&meta.location, &BTreeMap::new()).unwrap();
         let schema = Arc::new(
             StructType::try_new([
@@ -722,7 +859,7 @@ pub(crate) mod tests {
             meta: meta.clone(),
             range: None,
         };
-        let reader = crate::reader::open_with(&engine, &file, schema, None, predicate).unwrap();
+        let reader = crate::reader::open_with(&engine, &file, schema, deleted, predicate).unwrap();
         let mut out = vec![];
         for b in reader {
             let b = b.unwrap();
@@ -832,9 +969,9 @@ pub(crate) mod tests {
                         call("equal", vec![call("upper", vec![col(1)]), s_("X")]),
                     ],
                 ),
-                // The second conjunct is not pushed, so only `a > 5` is a bound; rows matching the
-                // whole filter are none, and the read must still return everything `a > 5` allows.
-                Box::new(|_| Some(false)),
+                // The second conjunct is not pushed, so `a > 5` alone bounds the read: it must
+                // still return every row `a > 5` allows, whatever `upper(s) = 'X'` says.
+                Box::new(|r| cmp(r.0, |a| a > 5)),
             ),
         ];
 

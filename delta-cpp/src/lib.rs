@@ -108,7 +108,20 @@ fn new_reader(ctx: ffi::FfiDeltaScanContext) -> Result<Box<DeltaFileReader>, Str
     let schema = reader::parse_schema(&ctx.physical_schema_json)?;
     let deleted =
         reader::resolve_deleted_rows(&ctx.dv_descriptor_json, &ctx.table_root, &options, &engine)?;
-    let pushed = filter::lower(&ctx.substrait_filter_bytes, &schema)?;
+    // The filter is a hint: Velox applies the real one. Bytes that do not decode (a Substrait
+    // version this build does not read, say) must not fail the read, so they push nothing.
+    let pushed = match filter::lower(&ctx.substrait_filter_bytes, &schema) {
+        Ok(pushed) => pushed,
+        Err(e) => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                eprintln!(
+                    "delta-cpp: reading without filter pushdown, the filter was not usable: {e}"
+                )
+            });
+            None
+        }
+    };
     Ok(Box::new(DeltaFileReader {
         engine,
         file,
