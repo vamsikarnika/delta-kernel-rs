@@ -231,6 +231,29 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn read_files_honours_a_range_and_clamps_its_end_at_the_end_of_the_file() {
+        let storage = SyncStorageHandler::new(None);
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let path = tmp_dir.path().join("ranged.bin");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let url = Url::from_file_path(path).unwrap();
+        let read = |range| {
+            storage
+                .read_files(vec![(url.clone(), Some(range))])
+                .unwrap()
+                .next()
+                .unwrap()
+        };
+        assert_eq!(read(2..5).unwrap(), bytes::Bytes::from("234"));
+        assert_eq!(read(0..10).unwrap(), bytes::Bytes::from("0123456789"));
+        // As with the object-store handlers, a range that ends past the end of the file is cut
+        // short there, and one that starts past it is an error. A caller must not assume the
+        // length it asked for: `DeletionVectorDescriptor::read` checks it.
+        assert_eq!(read(5..20).unwrap(), bytes::Bytes::from("56789"));
+        assert!(read(20..30).is_err());
+    }
+
     /// `list_from` against an [`ObjectStore`] must walk subdirectories, matching the local FS
     /// implementation that uses `read_dir` recursively.
     #[tokio::test]

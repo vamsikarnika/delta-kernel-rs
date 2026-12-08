@@ -39,6 +39,9 @@ including DVs packed into one file and a DV in a different bucket, through each 
 (filter, base schema, function table). The reader lowers what it supports to a kernel `Predicate`,
 and the kernel uses it to skip Parquet row groups from footer statistics. It is a hint only: rows
 inside a kept row group are not filtered, so the caller must still apply the real filter.
+Bytes that do not decode as a Substrait `ExtendedExpression` (for example a newer Substrait than
+this build reads) are not an error either: the file is read without pushdown, and the first time
+that happens in a process a line is written to stderr.
 
 - Supported: `=`, `!=`, `<`, `<=`, `>`, `>=`, `is null`, `is not null`, `and`, `or`, `not`, `IN`,
   over top-level boolean, integral, string and date columns with literals of the same kind.
@@ -48,5 +51,16 @@ inside a kept row group are not filtered, so the caller must still apply the rea
   one unsupported part drops the whole `OR` / `NOT`, because dropping it would lose rows.
 - Column names must be the physical names in `physical_schema_json`. Gluten rewrites a Delta
   scan's filters to physical names under column mapping.
-- Invalid protobuf bytes are an error; `DeltaFileReader::pushed_conjuncts()` reports how many
-  conjuncts were used, for diagnostics.
+- `DeltaFileReader::pushed_conjuncts()` reports how many conjuncts were used, for diagnostics.
+
+## Projection and partition columns
+
+`physical_schema_json` is the projection: the kernel reads exactly those columns, in that order,
+and a struct column may list only some of its fields (nested pruning). The output stream has that
+schema. An empty schema (`count(*)`) is allowed and returns zero-column batches that still carry
+the row count.
+
+Partition columns are not in the data files, so they must NOT be listed in
+`physical_schema_json`: the kernel fills a column it cannot find in the file with nulls (right for
+schema evolution, silently wrong for a partition column). The caller supplies partition values
+itself, as it does for hudi-rs, and fills in any column that is absent from the output.

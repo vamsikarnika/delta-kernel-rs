@@ -624,7 +624,9 @@ impl DeletionVectorDescriptor {
                 // follows the 1-byte version header we start at byte 0 instead, which costs one
                 // byte and keeps the version check; otherwise the version byte is not fetched
                 // (checking it would take a second request) and the size, magic and CRC checks below
-                // still cover this DV.
+                // still cover this DV. So a file of an unsupported version is rejected only when
+                // it is read from byte 0 (this DV is the first in the file, or the handler returned
+                // the whole file); a later DV in it is read on the strength of those three checks.
                 let range_start = if this_dv_start == 1 { 0 } else { this_dv_start };
                 let requested = dv_end - range_start;
                 let dv_data = storage.read_small_file((
@@ -633,12 +635,20 @@ impl DeletionVectorDescriptor {
                 ))?;
 
                 // `base` is the file position of `dv_data[0]`. A StorageHandler is supposed to
-                // honour the range, but one that returns the whole file instead is still read
-                // correctly: any other length is taken as the whole file, positioned at 0.
+                // honour the range, and then returns exactly `requested` bytes. One that ignores
+                // the range returns the whole file, which must reach at least `dv_end`, and is
+                // positioned at 0. Anything shorter is a truncated file or a range clamped at the
+                // end of the file, and is reported as such rather than read as a whole file.
                 let base = if dv_data.len() == requested {
                     range_start
-                } else {
+                } else if dv_data.len() >= dv_end {
                     0
+                } else {
+                    return Err(Error::Kernel(KernelError::DeletionVector(format!(
+                        "Can't read deletion vector for {path} as there are not enough bytes. \
+                         Expected {requested} (bytes {range_start}..{dv_end}), but got {}",
+                        dv_data.len()
+                    ))));
                 };
                 let dv_data_len = dv_data.len();
 
@@ -2250,6 +2260,69 @@ mod tests {
         f: &DvFile,
     ) -> crate::Result<Vec<u64>> {
         Ok(dv.read(storage, &f.url)?.iter().collect())
+    }
+
+    /// A handler that clamps a range at the end of the file, as some stores do, instead of failing.
+    struct ClampingStorage(Arc<dyn StorageHandler>);
+
+    impl StorageHandler for ClampingStorage {
+        fn list_from(
+            &self,
+            path: &Url,
+            end: Option<&Url>,
+        ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+            self.0.list_from(path, end)
+        }
+        fn read_files(
+            &self,
+            files: Vec<FileSlice>,
+        ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
+            let mut out = vec![];
+            for (url, range) in files {
+                let whole = self.0.read_files(vec![(url, None)])?.next().unwrap()?;
+                let bytes = match range {
+                    Some(r) => {
+                        let end = (r.end as usize).min(whole.len());
+                        whole.slice((r.start as usize).min(end)..end)
+                    }
+                    None => whole,
+                };
+                out.push(Ok(bytes));
+            }
+            Ok(Box::new(out.into_iter()))
+        }
+        fn put(&self, path: &Url, data: Bytes, overwrite: bool) -> KernelResult<()> {
+            self.0.put(path, data, overwrite)
+        }
+        fn copy_atomic(&self, src: &Url, dest: &Url) -> KernelResult<()> {
+            self.0.copy_atomic(src, dest)
+        }
+        fn head(&self, path: &Url) -> KernelResult<FileMeta> {
+            self.0.head(path)
+        }
+        fn delete(&self, path: &Url) -> KernelResult<()> {
+            self.0.delete(path)
+        }
+    }
+
+    #[test]
+    fn a_range_clamped_at_the_end_of_a_truncated_file_is_a_clear_error() {
+        let f = packed();
+        let last = f.rows.len() - 1;
+        // Cut the file in the middle of the last DV.
+        f.rewrite(|b| b.truncate(f.end(last) - 3));
+        let storage = ClampingStorage(SyncEngine::new().storage_handler());
+        let err = f
+            .descriptor(last)
+            .read(Arc::new(storage), &f.url)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not enough bytes"), "{err}");
+        // A handler that ignores the range sees the same file, and says the same.
+        let err = read_rows(&f.descriptor(last), RecordingStorage::new(false), &f)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not enough bytes"), "{err}");
     }
 
     #[test]

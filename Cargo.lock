@@ -1593,13 +1593,16 @@ name = "delta-cpp"
 version = "0.1.0"
 dependencies = [
  "arrow-array 60.0.0",
+ "arrow-cast 60.0.0",
  "arrow-schema 60.0.0",
  "arrow-select 60.0.0",
+ "async-trait",
  "bytes",
  "cxx",
  "cxx-build",
  "delta_kernel",
  "delta_kernel_default_engine",
+ "futures",
  "object_store 0.14.2",
  "parquet 60.0.0",
  "prost 0.14.3",

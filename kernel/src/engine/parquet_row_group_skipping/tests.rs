@@ -2236,3 +2236,42 @@ fn checkpoint_filter_nested_struct_column_stats() {
         &NO_PARTITIONS
     ));
 }
+
+/// A row group is placed in a split by the first byte of its first column chunk. Some writers
+/// record a dictionary page offset of 0, which is not where any page can be (the file opens with
+/// the 4-byte magic), and would put every such group in the first split.
+#[test]
+fn a_zero_dictionary_offset_does_not_place_a_row_group_at_the_start_of_the_file() {
+    let values: ArrayRef = Arc::new(StringArray::from(vec!["a", "b"]));
+    let builder = parquet_reader(write_row_groups(&["s"], [values]));
+    let group = builder.metadata().row_group(0);
+    let honest = group.column(0).byte_range().0;
+    assert!(honest >= 4);
+    assert_eq!(row_group_start(group), Some(honest));
+
+    let with = |dictionary: Option<i64>, data_page: i64, file_offset: Option<i64>| {
+        let column = ColumnChunkMetaData::builder(group.column(0).column_descr_ptr())
+            .set_num_values(2)
+            .set_dictionary_page_offset(dictionary)
+            .set_data_page_offset(data_page)
+            .set_total_compressed_size(10)
+            .build()
+            .unwrap();
+        let mut group = group
+            .clone()
+            .into_builder()
+            .set_column_metadata(vec![column]);
+        if let Some(offset) = file_offset {
+            group = group.set_file_offset(offset);
+        }
+        group.build().unwrap()
+    };
+    // A dictionary page offset of 0: the data page offset stands in for it ...
+    assert_eq!(row_group_start(&with(Some(0), 100, None)), Some(100));
+    // ... and then the row group's own file offset ...
+    assert_eq!(row_group_start(&with(Some(0), 0, Some(200))), Some(200));
+    // ... and a group that gives no usable position is not placed.
+    assert_eq!(row_group_start(&with(Some(0), 0, Some(0))), None);
+    // A real dictionary offset is used as is.
+    assert_eq!(row_group_start(&with(Some(50), 100, None)), Some(50));
+}
