@@ -63,26 +63,33 @@ pub fn read_ahead() -> delta_kernel_default_engine::parquet::ReadAhead {
 
 /// One executor for every engine. Its worker threads do the I/O and the Parquet decode, so the
 /// calling (Velox) threads only wait for results. Defaults to 4 workers or the number of cores,
-/// whichever is smaller.
+/// whichever is smaller. The thread count is read when the first engine is built; changing the
+/// environment variable afterwards has no effect.
+///
+/// Only a started runtime is kept. A failed start is reported to the caller that hit it and tried
+/// again by the next one, so a transient failure (no threads available for a moment) does not
+/// disable native reads for the life of the process.
 fn executor() -> Result<Arc<TokioMultiThreadExecutor>, String> {
-    static EXECUTOR: OnceLock<Result<Arc<TokioMultiThreadExecutor>, String>> = OnceLock::new();
-    EXECUTOR
-        .get_or_init(|| {
-            let workers = std::env::var(WORKER_THREADS_ENV)
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .filter(|n| *n > 0)
-                .unwrap_or_else(|| {
-                    std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4)
-                        .min(4)
-                });
-            TokioMultiThreadExecutor::new_owned_runtime(Some(workers), None)
-                .map(Arc::new)
-                .map_err(|e| format!("cannot start the I/O runtime: {e}"))
-        })
-        .clone()
+    static EXECUTOR: Mutex<Option<Arc<TokioMultiThreadExecutor>>> = Mutex::new(None);
+    let mut slot = EXECUTOR.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(executor) = slot.as_ref() {
+        return Ok(executor.clone());
+    }
+    let workers = std::env::var(WORKER_THREADS_ENV)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(4)
+        });
+    let executor = TokioMultiThreadExecutor::new_owned_runtime(Some(workers), None)
+        .map(Arc::new)
+        .map_err(|e| format!("cannot start the I/O runtime: {e}"))?;
+    *slot = Some(executor.clone());
+    Ok(executor)
 }
 
 /// Identifies one store: its kind, its bucket / container / account, and the options it was built
@@ -128,11 +135,39 @@ fn classify(url: &Url) -> Result<(ObjectStoreScheme, &'static str, String), Stri
     Ok((scheme, kind, authority))
 }
 
-/// A URL without credentials, for error messages.
-fn redact(url: &Url) -> String {
+/// A URL without anything that could be a credential, for error messages: no user name or password
+/// (`user:secret@host`), no query (a SAS token or signature) and no fragment.
+pub(crate) fn redact(url: &Url) -> String {
     let mut u = url.clone();
     let _ = u.set_password(None);
+    let _ = u.set_username("");
+    u.set_query(None);
+    u.set_fragment(None);
     u.to_string()
+}
+
+/// The same for a string that may not even parse as a URL. An unparsable string is not echoed: it
+/// may be a URL with a typo in it, and so still hold a secret. Only its scheme is shown.
+pub(crate) fn redact_text(text: &str) -> String {
+    if text.starts_with('/') {
+        // A local path holds no credentials.
+        return text.to_string();
+    }
+    if let Ok(url) = Url::parse(text) {
+        return redact(&url);
+    }
+    match text.split_once(':') {
+        Some((scheme, _))
+            if !scheme.is_empty()
+                && scheme.len() <= 16
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) =>
+        {
+            format!("{scheme}:<unparsable location>")
+        }
+        _ => "<unparsable location>".to_string(),
+    }
 }
 
 /// Checks the options that `object_store` builds requests from. A bad endpoint or region does not
@@ -250,19 +285,57 @@ fn build_store(
     })
 }
 
-type Cache = Mutex<HashMap<EngineKey, Arc<SharedEngine>>>;
+/// The most engines kept. One engine is one connection pool for one (bucket, options), so a
+/// process normally needs a handful. The bound is for options that change over time: credentials
+/// passed inline and rotated make a new key each time, and without a bound each would stay.
+const MAX_ENGINES: usize = 64;
 
-fn cache() -> &'static Cache {
-    static CACHE: OnceLock<Cache> = OnceLock::new();
+#[derive(Default)]
+struct Cache {
+    engines: HashMap<EngineKey, (Arc<SharedEngine>, u64)>,
+    /// Bumped on every use; the entry with the smallest value is the least recently used.
+    clock: u64,
+}
+
+impl Cache {
+    fn get(&mut self, key: &EngineKey) -> Option<Arc<SharedEngine>> {
+        self.clock += 1;
+        let clock = self.clock;
+        self.engines.get_mut(key).map(|(engine, used)| {
+            *used = clock;
+            engine.clone()
+        })
+    }
+
+    fn insert(&mut self, key: EngineKey, engine: Arc<SharedEngine>, max: usize) {
+        while self.engines.len() >= max.max(1) {
+            let oldest = self
+                .engines
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                // A read that holds the evicted engine keeps it alive until it finishes.
+                Some(k) => self.engines.remove(&k),
+                None => break,
+            };
+        }
+        self.clock += 1;
+        self.engines.insert(key, (engine, self.clock));
+    }
+}
+
+fn cache() -> &'static Mutex<Cache> {
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
 /// The engine for the store that holds `url`, built on first use and then shared. Splits of the
 /// same bucket with the same options share one engine, and so one connection pool.
 ///
-/// Engines are never evicted: there is one per distinct (bucket, options) a process reads from,
-/// which is small, but credentials that rotate by changing the options would grow the cache. That
-/// is for the vended-credentials work, which needs a refreshable credential provider instead.
+/// At most [`MAX_ENGINES`] are kept, the least recently used going first. Credentials that rotate
+/// by changing the options still cost one engine per rotation until they age out; the vended-
+/// credentials work needs a refreshable credential provider so that they do not.
 pub fn engine_for(
     url: &Url,
     options: &BTreeMap<String, String>,
@@ -277,7 +350,7 @@ pub fn engine_for(
     // Building a store does no I/O, so holding the lock across it is fine.
     let mut engines = cache().lock().unwrap_or_else(|p| p.into_inner());
     if let Some(engine) = engines.get(&key) {
-        return Ok(engine.clone());
+        return Ok(engine);
     }
     let store = build_store(&scheme, url, options)?;
     let engine = Arc::new(
@@ -285,7 +358,7 @@ pub fn engine_for(
             .with_task_executor(executor()?)
             .build(),
     );
-    engines.insert(key, engine.clone());
+    engines.insert(key, engine.clone(), MAX_ENGINES);
     Ok(engine)
 }
 
@@ -302,6 +375,46 @@ mod tests {
 
     fn engine(url: &str, o: &BTreeMap<String, String>) -> Result<Arc<SharedEngine>, String> {
         engine_for(&Url::parse(url).unwrap(), o)
+    }
+
+    #[test]
+    fn the_engine_cache_is_bounded_and_evicts_the_least_recently_used() {
+        let mut cache = Cache::default();
+        let mk = |i: usize| EngineKey {
+            kind: "s3",
+            authority: format!("b{i}"),
+            options: BTreeMap::new(),
+        };
+        let engine = engine("memory:///cache-bound", &opts(&[])).unwrap();
+        for i in 0..3 {
+            cache.insert(mk(i), engine.clone(), 3);
+        }
+        assert!(cache.get(&mk(0)).is_some()); // 0 is now newer than 1
+        cache.insert(mk(3), engine.clone(), 3);
+        assert_eq!(cache.engines.len(), 3);
+        assert!(
+            cache.get(&mk(1)).is_none(),
+            "the least recently used is evicted"
+        );
+        assert!(cache.get(&mk(0)).is_some() && cache.get(&mk(3)).is_some());
+    }
+
+    #[test]
+    fn error_text_never_holds_a_credential() {
+        let secret = "s3cr3t";
+        for text in [
+            format!("s3://user:{secret}@bucket/key"),
+            format!("abfss://c@acct.dfs.core.windows.net/p?sig={secret}"),
+            format!("https://host/p?X-Amz-Signature={secret}#{secret}"),
+            format!("s3://user:{secret}@bucket/ke y%zz"),
+            format!("s3://bu cket:{secret}@x"),
+            format!("not a url {secret}"),
+        ] {
+            let shown = redact_text(&text);
+            assert!(!shown.contains(secret), "{text} -> {shown}");
+        }
+        assert_eq!(redact_text("/tmp/a b/c"), "/tmp/a b/c");
+        assert_eq!(redact_text("s3://bucket/a/b"), "s3://bucket/a/b");
     }
 
     #[test]

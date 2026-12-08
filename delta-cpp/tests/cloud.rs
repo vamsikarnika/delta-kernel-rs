@@ -2,8 +2,9 @@
 //! emulators. Ignored by default; run them with `delta-cpp/tests/run-cloud-tests.sh`, or set the
 //! variables below and `cargo test -p delta-cpp --test cloud -- --ignored`.
 //!
-//! * S3 (MinIO): `DELTA_CPP_TEST_S3_ENDPOINT` (e.g. `http://127.0.0.1:9000`), with buckets
-//!   `delta-test` and `delta-test-2`; credentials `minioadmin` / `minioadmin`.
+//! * S3 (adobe/s3mock): `DELTA_CPP_TEST_S3_ENDPOINT` (e.g. `http://127.0.0.1:9090`), with buckets
+//!   `delta-test` and `delta-test-2`; the mock accepts any credentials (the tests send
+//!   `minioadmin` / `minioadmin`).
 //! * GCS (fake-gcs-server): `DELTA_CPP_TEST_GCS_ENDPOINT` (e.g. `http://127.0.0.1:4443`), with
 //!   buckets `delta-test` and `delta-test-2`.
 //! * Azure (Azurite): `DELTA_CPP_TEST_AZURE=1`, with containers `delta-test` and `delta-test-2` in

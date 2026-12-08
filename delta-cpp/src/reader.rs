@@ -52,9 +52,11 @@ impl DataFile {
 /// not `%`. It is percent-encoded here, so the store, which decodes a URL path, asks for exactly
 /// that key.
 pub fn parse_location(file_path: &str) -> Result<Url, String> {
-    let not_absolute = || format!("not an absolute path: {file_path}");
+    // Never put the raw string in an error: it may carry credentials or a signature.
+    let shown = store::redact_text(file_path);
+    let not_absolute = || format!("not an absolute path: {shown}");
     let bad = |why: &str| {
-        format!("data file location must be an absolute path or a URL ({why}): {file_path}")
+        format!("data file location must be an absolute path or a URL ({why}): {shown}")
     };
     if file_path.starts_with('/') {
         return Url::from_file_path(file_path).map_err(|_| not_absolute());
@@ -110,7 +112,7 @@ pub fn resolve_file(
         engine
             .storage_handler()
             .head(&location)
-            .map_err(|e| format!("cannot stat {location}: {e}"))?
+            .map_err(|e| format!("cannot stat {}: {e}", store::redact(&location)))?
             .size
     };
     Ok(DataFile {
@@ -170,8 +172,8 @@ pub fn resolve_deleted_rows(
         // Inline and absolute-path DVs never look at the root.
         url::Url::parse("file:///").expect("valid url")
     } else {
-        let mut root =
-            url::Url::parse(table_root).map_err(|e| format!("bad table root {table_root}: {e}"))?;
+        let mut root = url::Url::parse(table_root)
+            .map_err(|e| format!("bad table root {}: {e}", store::redact_text(table_root)))?;
         if !root.path().ends_with('/') {
             root.set_path(&format!("{}/", root.path()));
         }
@@ -245,6 +247,36 @@ pub fn drop_deleted(batch: RecordBatch, deleted: &[u64]) -> Result<RecordBatch, 
     }
 }
 
+/// Gives `batch` exactly the schema the stream declared. The Parquet reader keeps the file's own
+/// names for nested children (`item` or `element` in a list, `key_value` or `entries` in a map) and
+/// its own field metadata, so batches of different files differ from the declared schema, and from
+/// each other, in ways a consumer of an Arrow stream is entitled not to see. Columns are cast only
+/// when the schemas differ; for equal data types a cast is a cheap re-wrap.
+fn conform(batch: RecordBatch, declared: &ArrowSchemaRef) -> Result<RecordBatch, ArrowError> {
+    if batch.schema() == *declared {
+        return Ok(batch);
+    }
+    if batch.num_columns() != declared.fields().len() {
+        return Err(ArrowError::SchemaError(format!(
+            "the file has {} of the {} requested columns",
+            batch.num_columns(),
+            declared.fields().len()
+        )));
+    }
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(declared.fields())
+        .map(|(c, f)| {
+            arrow_cast::cast(c, f.data_type()).map_err(|e| {
+                ArrowError::SchemaError(format!("column {} does not fit its type: {e}", f.name()))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    RecordBatch::try_new_with_options(declared.clone(), columns, &options)
+}
+
 type KernelBatches = delta_kernel::FileDataReadResultIterator;
 
 fn external<E: std::error::Error + Send + Sync + 'static>(e: E) -> ArrowError {
@@ -275,9 +307,15 @@ impl LiveRows {
         let batch = ArrowEngineData::try_from_engine_data(data)
             .map_err(external)
             .map(RecordBatch::from)?;
-        if !self.helper {
-            return Ok(batch);
-        }
+        let batch = if self.helper {
+            self.drop_helper(batch)?
+        } else {
+            batch
+        };
+        conform(batch, &self.schema)
+    }
+
+    fn drop_helper(&mut self, batch: RecordBatch) -> Result<RecordBatch, ArrowError> {
         let positions = batch
             .column_by_name(ROW_INDEX_COLUMN)
             .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
@@ -388,7 +426,7 @@ pub fn open_with(
             file.range.clone(),
             crate::store::read_ahead(),
         )
-    .map_err(|e| format!("open parquet: {e}"))?;
+        .map_err(|e| format!("open parquet: {e}"))?;
     Ok(LiveRows {
         batches,
         schema: Arc::new(arrow_schema),
@@ -424,7 +462,11 @@ mod tests {
             .collect();
         LiveRows {
             batches: Box::new(data.into_iter()),
-            schema: Arc::new(ArrowSchema::empty()),
+            schema: Arc::new(ArrowSchema::new(vec![arrow_schema::Field::new(
+                "v",
+                arrow_schema::DataType::Int32,
+                false,
+            )])),
             helper: true,
             deleted,
             whole_file,
@@ -863,9 +905,15 @@ mod tests {
         let wait = std::time::Duration::from_millis(60);
         let off = ReadAhead::default();
         let (rows_off, t_off) = timed_read(&meta, wait, wait, None, off);
-        let rg_only = ReadAhead { next_row_group: true, batches: 0 };
+        let rg_only = ReadAhead {
+            next_row_group: true,
+            batches: 0,
+        };
         let (rows_rg, t_rg) = timed_read(&meta, wait, wait, None, rg_only);
-        let both = ReadAhead { next_row_group: true, batches: 4 };
+        let both = ReadAhead {
+            next_row_group: true,
+            batches: 4,
+        };
         let (rows_both, t_both) = timed_read(&meta, wait, wait, None, both);
         eprintln!("on demand {t_off:?}, row group ahead {t_rg:?}, both {t_both:?}");
         let expected: Vec<i32> = (0..32).collect();
@@ -874,8 +922,14 @@ mod tests {
         assert_eq!(rows_both, expected);
         // Each row group costs one fetch and one batch of consuming: on demand adds them up,
         // reading ahead overlaps them.
-        assert!(t_rg < t_off.mul_f64(0.8), "off {t_off:?}, row group ahead {t_rg:?}");
-        assert!(t_both < t_off.mul_f64(0.8), "off {t_off:?}, both {t_both:?}");
+        assert!(
+            t_rg < t_off.mul_f64(0.8),
+            "off {t_off:?}, row group ahead {t_rg:?}"
+        );
+        assert!(
+            t_both < t_off.mul_f64(0.8),
+            "off {t_off:?}, both {t_both:?}"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -884,7 +938,10 @@ mod tests {
         use delta_kernel_default_engine::parquet::ReadAhead;
         let (dir, meta) = many_row_groups(8);
         let none = std::time::Duration::ZERO;
-        let ahead = ReadAhead { next_row_group: true, batches: 4 };
+        let ahead = ReadAhead {
+            next_row_group: true,
+            batches: 4,
+        };
         let half = meta.size / 2;
         let (first, _) = timed_read(&meta, none, none, Some(0..half), ahead);
         let (second, _) = timed_read(&meta, none, none, Some(half..meta.size), ahead);
@@ -894,4 +951,92 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// A file with a non-null column with a field id, a list, a struct and a map.
+    fn nested_file() -> (std::path::PathBuf, DataFile) {
+        use arrow_array::builder::{Int32Builder, ListBuilder, MapBuilder, StringBuilder};
+        use arrow_array::{ArrayRef, StructArray};
+        use arrow_schema::{DataType, Field};
+        use parquet::arrow::ArrowWriter;
+        let dir = std::env::temp_dir().join(format!("delta-cpp-nested-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nested.parquet");
+        let id = Int32Array::from(vec![10, 11, 12, 13]);
+        let mut list = ListBuilder::new(Int32Builder::new());
+        let mut map = MapBuilder::new(None, StringBuilder::new(), Int32Builder::new());
+        for i in 0..4 {
+            list.values().append_value(i);
+            list.values().append_null();
+            list.append(true);
+            map.keys().append_value(format!("k{i}"));
+            map.values().append_value(i);
+            map.append(true).unwrap();
+        }
+        let list = list.finish();
+        let map = map.finish();
+        let s = StructArray::from(vec![
+            (
+                Arc::new(Field::new("a", DataType::Int32, true)),
+                Arc::new(Int32Array::from(vec![Some(1), None, Some(3), None])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("b", DataType::Utf8, true)),
+                Arc::new(arrow_array::StringArray::from(vec!["w", "x", "y", "z"])) as ArrayRef,
+            ),
+        ]);
+        let id_field = Field::new("id", DataType::Int32, false)
+            .with_metadata([("PARQUET:field_id".to_string(), "1".to_string())]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            id_field,
+            Field::new("l", list.data_type().clone(), true),
+            Field::new("s", s.data_type().clone(), true),
+            Field::new("m", map.data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(id), Arc::new(list), Arc::new(s), Arc::new(map)],
+        )
+        .unwrap();
+        let mut w =
+            ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        let meta = FileMeta {
+            location: Url::from_file_path(&path).unwrap(),
+            last_modified: 0,
+            size,
+        };
+        (dir, DataFile { meta, range: None })
+    }
+
+    #[test]
+    fn batches_have_the_declared_schema_for_nested_nullable_and_field_id_columns() {
+        let (dir, file) = nested_file();
+        let engine = store::engine_for(&file.meta.location, &BTreeMap::new()).unwrap();
+        let schema = parse_schema(
+            r#"{"type":"struct","fields":[
+              {"name":"id","type":"integer","nullable":false,"metadata":{"parquet.field.id":1}},
+              {"name":"l","type":{"type":"array","elementType":"integer","containsNull":true},
+               "nullable":true,"metadata":{}},
+              {"name":"s","type":{"type":"struct","fields":[
+                 {"name":"a","type":"integer","nullable":true,"metadata":{}},
+                 {"name":"b","type":"string","nullable":true,"metadata":{}}]},
+               "nullable":true,"metadata":{}},
+              {"name":"m","type":{"type":"map","keyType":"string","valueType":"integer",
+               "valueContainsNull":true},"nullable":true,"metadata":{}}]}"#,
+        )
+        .unwrap();
+        for deleted in [None, Some(&[1u64][..])] {
+            let reader = open_with(&engine, &file, schema.clone(), deleted, None).unwrap();
+            let declared = reader.schema();
+            let mut rows = 0;
+            for b in reader {
+                let b = b.unwrap();
+                assert_eq!(b.schema(), declared, "deleted={deleted:?}");
+                rows += b.num_rows();
+            }
+            assert_eq!(rows, if deleted.is_some() { 3 } else { 4 });
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
 }

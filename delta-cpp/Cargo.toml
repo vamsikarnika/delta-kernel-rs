@@ -24,6 +24,7 @@ crate-type = ["cdylib", "rlib"]
 # The Arrow crates must be the same major version the default engine uses (arrow-60), so that
 # RecordBatch and object_store types are the same types on both sides.
 arrow-array = { version = "60", features = ["ffi"] }
+arrow-cast = "60"
 arrow-schema = "60"
 arrow-select = "60"
 cxx = "1.0"
