@@ -32,3 +32,21 @@ refreshable credential provider and are a separate piece of work.
 `cargo test -p delta-cpp` runs the unit tests against local files and in-memory stores.
 `tests/run-cloud-tests.sh` starts S3, GCS and Azure emulators in Docker and reads a DV table,
 including DVs packed into one file and a DV in a different bucket, through each of them.
+
+## Filter pushdown
+
+`FfiDeltaScanContext.substrait_filter_bytes` takes a serialized Substrait `ExtendedExpression`
+(filter, base schema, function table). The reader lowers what it supports to a kernel `Predicate`,
+and the kernel uses it to skip Parquet row groups from footer statistics. It is a hint only: rows
+inside a kept row group are not filtered, so the caller must still apply the real filter.
+
+- Supported: `=`, `!=`, `<`, `<=`, `>`, `>=`, `is null`, `is not null`, `and`, `or`, `not`, `IN`,
+  over top-level boolean, integral, string and date columns with literals of the same kind.
+- Unsupported (left out, never an error): functions, casts, nested fields, floating point,
+  decimals, timestamps, null literals, columns that are not in `physical_schema_json`.
+- A top-level `AND` is split and each conjunct is kept or dropped on its own. Under `OR` / `NOT`
+  one unsupported part drops the whole `OR` / `NOT`, because dropping it would lose rows.
+- Column names must be the physical names in `physical_schema_json`. Gluten rewrites a Delta
+  scan's filters to physical names under column mapping.
+- Invalid protobuf bytes are an error; `DeltaFileReader::pushed_conjuncts()` reports how many
+  conjuncts were used, for diagnostics.

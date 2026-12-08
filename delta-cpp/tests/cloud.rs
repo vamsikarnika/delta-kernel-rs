@@ -71,6 +71,7 @@ impl Target {
             physical_schema_json: SCHEMA.to_string(),
             props_keys: self.props.iter().map(|(k, _)| k.clone()).collect(),
             props_values: self.props.iter().map(|(_, v)| v.clone()).collect(),
+            substrait_filter_bytes: vec![],
         }
     }
 }
