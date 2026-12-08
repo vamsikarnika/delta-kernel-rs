@@ -841,17 +841,107 @@ mod tests {
         (dir, meta)
     }
 
+    /// A store that records when every read started and ended and which bytes it asked for.
+    #[derive(Debug)]
+    struct RecordingStore<S> {
+        inner: S,
+        gets: std::sync::Mutex<Vec<(std::time::Instant, std::time::Instant, Range<u64>)>>,
+    }
+
+    impl<S: object_store::ObjectStore> std::fmt::Display for RecordingStore<S> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "RecordingStore({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl<S: object_store::ObjectStore> object_store::ObjectStore for RecordingStore<S> {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            let asked = match &options.range {
+                Some(object_store::GetRange::Bounded(r)) => r.clone(),
+                _ => 0..u64::MAX,
+            };
+            let start = std::time::Instant::now();
+            let got = self.inner.get_opts(location, options).await;
+            self.gets
+                .lock()
+                .unwrap()
+                .push((start, std::time::Instant::now(), asked));
+            got
+        }
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// What a read did: the values, the byte ranges asked of the store, and how many of its
+    /// requests were in flight while the consumer was busy with a batch.
+    struct Run {
+        values: Vec<i32>,
+        elapsed: std::time::Duration,
+        asked: Vec<Range<u64>>,
+        overlapped: usize,
+    }
+
     /// Reads every row of `meta` from a store that takes `latency` per request, spending
-    /// `consume` on each batch like a slow consumer. Returns the values and the elapsed time.
-    fn timed_read(
+    /// `consume` on each batch like a slow consumer.
+    fn run_read(
         meta: &FileMeta,
         latency: std::time::Duration,
         consume: std::time::Duration,
-        range: Option<std::ops::Range<u64>>,
+        range: Option<Range<u64>>,
+        predicate: Option<PredicateRef>,
         ahead: delta_kernel_default_engine::parquet::ReadAhead,
-    ) -> (Vec<i32>, std::time::Duration) {
-        use delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
+    ) -> Run {
         use delta_kernel_default_engine::DefaultEngineBuilder;
+        use delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
         use object_store::throttle::{ThrottleConfig, ThrottledStore};
         // An in-memory copy: the throttle wrapper cannot wrap the local file system.
         let memory = object_store::memory::InMemory::new();
@@ -866,14 +956,17 @@ mod tests {
                 bytes.into(),
             ))
             .unwrap();
-        let store = ThrottledStore::new(
-            memory,
-            ThrottleConfig {
-                wait_get_per_call: latency,
-                ..Default::default()
-            },
-        );
-        let engine = DefaultEngineBuilder::new(Arc::new(store))
+        let store = Arc::new(RecordingStore {
+            inner: ThrottledStore::new(
+                memory,
+                ThrottleConfig {
+                    wait_get_per_call: latency,
+                    ..Default::default()
+                },
+            ),
+            gets: Default::default(),
+        });
+        let engine = DefaultEngineBuilder::new(store.clone())
             .with_task_executor(Arc::new(
                 TokioMultiThreadExecutor::new_owned_runtime(Some(2), None).unwrap(),
             ))
@@ -885,17 +978,31 @@ mod tests {
         let start = std::time::Instant::now();
         let batches = engine
             .default_parquet_handler()
-            .read_parquet_file_range(meta, schema, None, range, ahead)
+            .read_parquet_file_range(meta, schema, predicate, range, ahead)
             .unwrap();
         let mut values = Vec::new();
+        let mut busy = Vec::new();
         for batch in batches {
             let batch = batch.unwrap();
             let batch = ArrowEngineData::try_from_engine_data(batch).unwrap();
             let col = batch.record_batch().column(0);
             values.extend(col.as_any().downcast_ref::<Int32Array>().unwrap().values());
+            let from = std::time::Instant::now();
             std::thread::sleep(consume);
+            busy.push((from, std::time::Instant::now()));
         }
-        (values, start.elapsed())
+        let elapsed = start.elapsed();
+        let gets = store.gets.lock().unwrap().clone();
+        let overlapped = gets
+            .iter()
+            .filter(|(s, e, _)| busy.iter().any(|(from, to)| s < to && e > from))
+            .count();
+        Run {
+            values,
+            elapsed,
+            asked: gets.into_iter().map(|(_, _, r)| r).collect(),
+            overlapped,
+        }
     }
 
     #[test]
@@ -903,33 +1010,30 @@ mod tests {
         use delta_kernel_default_engine::parquet::ReadAhead;
         let (dir, meta) = many_row_groups(8);
         let wait = std::time::Duration::from_millis(60);
-        let off = ReadAhead::default();
-        let (rows_off, t_off) = timed_read(&meta, wait, wait, None, off);
-        let rg_only = ReadAhead {
+        let run = |ahead| run_read(&meta, wait, wait, None, None, ahead);
+        let off = run(ReadAhead::default());
+        let rg_only = run(ReadAhead {
             next_row_group: true,
             batches: 0,
-        };
-        let (rows_rg, t_rg) = timed_read(&meta, wait, wait, None, rg_only);
-        let both = ReadAhead {
+        });
+        let both = run(ReadAhead {
             next_row_group: true,
             batches: 4,
-        };
-        let (rows_both, t_both) = timed_read(&meta, wait, wait, None, both);
-        eprintln!("on demand {t_off:?}, row group ahead {t_rg:?}, both {t_both:?}");
+        });
+        eprintln!(
+            "on demand {:?}, row group ahead {:?}, both {:?}",
+            off.elapsed, rg_only.elapsed, both.elapsed
+        );
         let expected: Vec<i32> = (0..32).collect();
-        assert_eq!(rows_off, expected);
-        assert_eq!(rows_rg, expected);
-        assert_eq!(rows_both, expected);
-        // Each row group costs one fetch and one batch of consuming: on demand adds them up,
-        // reading ahead overlaps them.
-        assert!(
-            t_rg < t_off.mul_f64(0.8),
-            "off {t_off:?}, row group ahead {t_rg:?}"
-        );
-        assert!(
-            t_both < t_off.mul_f64(0.8),
-            "off {t_off:?}, both {t_both:?}"
-        );
+        assert_eq!(off.values, expected);
+        assert_eq!(rg_only.values, expected);
+        assert_eq!(both.values, expected);
+        // Not wall-clock ratios, which a loaded machine can bend: whether a fetch was in flight
+        // while the consumer was busy with a batch. On demand, a fetch starts only when the
+        // consumer asks for the next batch, so none are.
+        assert_eq!(off.overlapped, 0, "on demand fetched while consuming");
+        assert!(rg_only.overlapped >= 3, "{}", rg_only.overlapped);
+        assert!(both.overlapped >= 3, "{}", both.overlapped);
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -943,11 +1047,57 @@ mod tests {
             batches: 4,
         };
         let half = meta.size / 2;
-        let (first, _) = timed_read(&meta, none, none, Some(0..half), ahead);
-        let (second, _) = timed_read(&meta, none, none, Some(half..meta.size), ahead);
+        let first = run_read(&meta, none, none, Some(0..half), None, ahead).values;
+        let second = run_read(&meta, none, none, Some(half..meta.size), None, ahead).values;
         let mut all = first.clone();
         all.extend(&second);
         assert_eq!(all, (0..32).collect::<Vec<i32>>(), "{first:?} {second:?}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn reading_ahead_does_not_fetch_row_groups_the_predicate_skips() {
+        use delta_kernel::expressions::{column_expr, Expression, Predicate};
+        use delta_kernel_default_engine::parquet::ReadAhead;
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        let (dir, meta) = many_row_groups(8);
+        // Four values per group, so `v = 0, 8, 16, 24` keeps groups 0, 2, 4 and 6.
+        let wanted = |v: i32| Predicate::eq(column_expr!("v"), Expression::literal(v));
+        let pred: PredicateRef = Arc::new(Predicate::or_from([0, 8, 16, 24].map(wanted)));
+        let file = std::fs::File::open(meta.location.to_file_path().unwrap()).unwrap();
+        let groups: Vec<Range<u64>> = SerializedFileReader::new(file)
+            .unwrap()
+            .metadata()
+            .row_groups()
+            .iter()
+            .map(|g| {
+                let (start, len) = g.column(0).byte_range();
+                start..start + len
+            })
+            .collect();
+        let none = std::time::Duration::ZERO;
+        let ahead = ReadAhead {
+            next_row_group: true,
+            batches: 0,
+        };
+        let run = run_read(&meta, none, none, None, Some(pred), ahead);
+        // The read keeps whole groups: 0..4, 8..12, 16..20, 24..28.
+        let kept: Vec<i32> = [0, 2, 4, 6].iter().flat_map(|g| g * 4..g * 4 + 4).collect();
+        assert_eq!(run.values, kept);
+        // No request touches a group the predicate rules out, whether asked for by the stream or
+        // by a prefetch.
+        for skipped in [1usize, 3, 5, 7] {
+            let g = &groups[skipped];
+            let touched: Vec<_> = run
+                .asked
+                .iter()
+                .filter(|r| r.start < g.end && r.end > g.start)
+                .collect();
+            assert!(
+                touched.is_empty(),
+                "group {skipped} {g:?} fetched: {touched:?}"
+            );
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 

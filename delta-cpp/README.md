@@ -51,8 +51,7 @@ that happens in a process a line is written to stderr.
   one unsupported part drops the whole `OR` / `NOT`, because dropping it would lose rows.
 - Column names must be the physical names in `physical_schema_json`. Gluten rewrites a Delta
   scan's filters to physical names under column mapping.
-- Invalid protobuf bytes are an error; `DeltaFileReader::pushed_conjuncts()` reports how many
-  conjuncts were used, for diagnostics.
+- `DeltaFileReader::pushed_conjuncts()` reports how many conjuncts were used, for diagnostics.
 
 ## Projection and partition columns
 

@@ -14,7 +14,7 @@ use delta_kernel::engine::arrow_utils::{
     RowIndexBuilder, fixup_parquet_read, ordering_needs_row_indexes, parquet_read_plan,
     to_parquet_bytes, validate_file_values_for_write,
 };
-use delta_kernel::engine::parquet_row_group_skipping::ParquetRowGroupSkipping;
+use delta_kernel::engine::parquet_row_group_skipping::{kept_row_groups, ParquetRowGroupSkipping};
 use delta_kernel::engine::{data_file_writer_options, reader_options, writer_options};
 use delta_kernel::expressions::ColumnName;
 use delta_kernel::object_store::path::Path;
@@ -550,7 +550,13 @@ async fn open_parquet_file(
             store,
             path,
             metadata: metadata.metadata().clone(),
-            end: byte_range.as_ref().map_or(u64::MAX, |r| r.end),
+            // The row groups this read will ask for, in order: the one to prefetch is the next of
+            // these, not the next in the file.
+            kept: kept_row_groups(
+                metadata.metadata(),
+                byte_range.as_ref(),
+                predicate.as_deref(),
+            ),
             pending: None,
         }),
         None => Box::new(reader),
@@ -663,8 +669,9 @@ struct ReadAheadReader {
     store: Arc<DynObjectStore>,
     path: Path,
     metadata: Arc<delta_kernel::parquet::file::metadata::ParquetMetaData>,
-    /// Row groups that start at or after this offset belong to another split: do not prefetch.
-    end: u64,
+    /// Ordinals of the row groups the read keeps (inside its split, not ruled out by its
+    /// predicate), ascending. Only these are ever read, so only these are prefetched.
+    kept: Vec<usize>,
     pending: Option<(
         Vec<Range<u64>>,
         AbortOnDrop<delta_kernel::parquet::errors::Result<Vec<bytes::Bytes>>>,
@@ -686,10 +693,8 @@ impl ReadAheadReader {
             .iter()
             .enumerate()
             .find(|(_, g)| g.columns().iter().any(|c| chunk(c) == *first))?;
-        let next = groups.get(at + 1)?;
-        if chunk(next.columns().first()?).start >= self.end {
-            return None;
-        }
+        // The next row group this read keeps, which may not be the one after `at`.
+        let next = groups.get(*self.kept.iter().find(|k| **k > at)?)?;
         ranges
             .iter()
             .map(|r| {

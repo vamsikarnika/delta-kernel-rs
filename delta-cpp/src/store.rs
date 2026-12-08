@@ -39,19 +39,56 @@ pub const READ_AHEAD_BATCHES_ENV: &str = "DELTA_CPP_READ_AHEAD_BATCHES";
 /// current one is consumed (on by default).
 pub const READ_AHEAD_ROW_GROUP_ENV: &str = "DELTA_CPP_READ_AHEAD_ROW_GROUP";
 
+/// `0`, `false`, `off` and `no` are off, `1`, `true`, `on` and `yes` are on, in any case.
+fn parse_switch(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "off" | "no" => Some(false),
+        "1" | "true" | "on" | "yes" => Some(true),
+        _ => None,
+    }
+}
+
+/// Reads a boolean switch from the environment. A value [`parse_switch`] does not know is reported
+/// and leaves `default`.
+fn env_switch(name: &str, default: bool) -> bool {
+    let Ok(value) = std::env::var(name) else {
+        return default;
+    };
+    parse_switch(&value).unwrap_or_else(|| {
+        eprintln!(
+            "delta-cpp: {name}={:?} is not a switch (0/1, true/false, on/off, yes/no); using {default}",
+            value.trim()
+        );
+        default
+    })
+}
+
+/// Reads a count from the environment. A value that is not a whole number is reported and leaves
+/// `default`.
+fn env_count(name: &str, default: usize) -> usize {
+    let Ok(value) = std::env::var(name) else {
+        return default;
+    };
+    match value.trim().parse::<usize>() {
+        Ok(n) => n,
+        Err(_) => {
+            eprintln!(
+                "delta-cpp: {name}={:?} is not a count; using {default}",
+                value.trim()
+            );
+            default
+        }
+    }
+}
+
 /// How far reads work ahead of their consumer, from the environment. The effective settings are
 /// printed once, on first use, so a run shows what was really in force.
 pub fn read_ahead() -> delta_kernel_default_engine::parquet::ReadAhead {
     static SETTINGS: OnceLock<delta_kernel_default_engine::parquet::ReadAhead> = OnceLock::new();
     *SETTINGS.get_or_init(|| {
         let settings = delta_kernel_default_engine::parquet::ReadAhead {
-            next_row_group: std::env::var(READ_AHEAD_ROW_GROUP_ENV)
-                .map(|v| !matches!(v.trim(), "0" | "false" | "FALSE" | "off"))
-                .unwrap_or(true),
-            batches: std::env::var(READ_AHEAD_BATCHES_ENV)
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(8),
+            next_row_group: env_switch(READ_AHEAD_ROW_GROUP_ENV, true),
+            batches: env_count(READ_AHEAD_BATCHES_ENV, 8),
         };
         eprintln!(
             "delta-cpp: read-ahead next_row_group={} batches={}",
@@ -135,12 +172,18 @@ fn classify(url: &Url) -> Result<(ObjectStoreScheme, &'static str, String), Stri
     Ok((scheme, kind, authority))
 }
 
-/// A URL without anything that could be a credential, for error messages: no user name or password
-/// (`user:secret@host`), no query (a SAS token or signature) and no fragment.
+/// A URL without anything that could be a credential, for error messages: no password, no query (a
+/// SAS token or signature) and no fragment. The user name goes too, except in an Azure URL without
+/// a password, where it is the container (`abfss://container@account...`), which an error needs to
+/// say and which is not a secret.
 pub(crate) fn redact(url: &Url) -> String {
     let mut u = url.clone();
+    let keep_container =
+        u.password().is_none() && matches!(u.scheme(), "abfs" | "abfss" | "az" | "adl" | "azure");
     let _ = u.set_password(None);
-    let _ = u.set_username("");
+    if !keep_container {
+        let _ = u.set_username("");
+    }
     u.set_query(None);
     u.set_fragment(None);
     u.to_string()
@@ -170,29 +213,32 @@ pub(crate) fn redact_text(text: &str) -> String {
     }
 }
 
-/// Checks the options that `object_store` builds requests from. A bad endpoint or region does not
-/// fail when the store is built; it panics later, inside an I/O worker, when the first request is
-/// made. Returns the options to use: values trimmed, and an empty endpoint or region dropped (as if
-/// unset). An invalid one is an error.
-fn checked_options(options: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, String> {
+/// Checks the options that `object_store` builds requests from, for the store of kind `kind`. A
+/// bad endpoint or region does not fail when the store is built; it panics later, inside an I/O
+/// worker, when the first request is made. Returns the options to use: values trimmed, and an
+/// empty endpoint or region dropped (as if unset). An invalid one is an error.
+///
+/// Only the options this kind of store reads are checked. One options map serves every store of a
+/// session, and a store ignores the keys of the others: a malformed `aws_endpoint` must not fail a
+/// read of a `gs://` or local file.
+fn checked_options(
+    kind: &str,
+    options: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
     for (k, v) in options {
         let v = v.trim();
-        let kind = if matches!(
-            k.parse::<AmazonS3ConfigKey>(),
-            Ok(AmazonS3ConfigKey::Endpoint)
-        ) || matches!(k.parse::<AzureConfigKey>(), Ok(AzureConfigKey::Endpoint))
-        {
-            Some("endpoint")
-        } else if matches!(
-            k.parse::<AmazonS3ConfigKey>(),
-            Ok(AmazonS3ConfigKey::Region)
-        ) {
-            Some("region")
-        } else {
-            None
+        let checked = match kind {
+            "s3" => match k.parse::<AmazonS3ConfigKey>() {
+                Ok(AmazonS3ConfigKey::Endpoint) => Some("endpoint"),
+                Ok(AmazonS3ConfigKey::Region) => Some("region"),
+                _ => None,
+            },
+            "azure" => matches!(k.parse::<AzureConfigKey>(), Ok(AzureConfigKey::Endpoint))
+                .then_some("endpoint"),
+            _ => None,
         };
-        match kind {
+        match checked {
             Some(_) if v.is_empty() => continue,
             Some("endpoint") => {
                 let ok = Url::parse(v).is_ok_and(|u| {
@@ -341,7 +387,7 @@ pub fn engine_for(
     options: &BTreeMap<String, String>,
 ) -> Result<Arc<SharedEngine>, String> {
     let (scheme, kind, authority) = classify(url)?;
-    let options = &checked_options(options)?;
+    let options = &checked_options(kind, options)?;
     let key = EngineKey {
         kind,
         authority,
@@ -413,6 +459,17 @@ mod tests {
             let shown = redact_text(&text);
             assert!(!shown.contains(secret), "{text} -> {shown}");
         }
+        // The container of an Azure URL is not a secret; a user name next to a password is dropped
+        // with it, and a user name on any other kind of URL could be a key.
+        assert_eq!(
+            redact_text("abfss://c1@acct.dfs.core.windows.net/p"),
+            "abfss://c1@acct.dfs.core.windows.net/p"
+        );
+        assert_eq!(
+            redact_text("abfss://c1:pw@acct.dfs.core.windows.net/p"),
+            "abfss://acct.dfs.core.windows.net/p"
+        );
+        assert_eq!(redact_text("s3://AKIAKEY@bucket/k"), "s3://bucket/k");
         assert_eq!(redact_text("/tmp/a b/c"), "/tmp/a b/c");
         assert_eq!(redact_text("s3://bucket/a/b"), "s3://bucket/a/b");
     }
@@ -484,6 +541,35 @@ mod tests {
         assert!(!err.is_empty());
         let err = engine("ftp://user:hunter2@host/file", &o).err().unwrap();
         assert!(!err.contains("hunter2"), "{err}");
+    }
+
+    #[test]
+    fn switches_are_read_in_any_case_and_unknown_values_are_not_taken_as_on_or_off() {
+        for off in ["0", "false", "FALSE", "False", "off", "OFF", "no", " No "] {
+            assert_eq!(parse_switch(off), Some(false), "{off}");
+        }
+        for on in ["1", "true", "True", "ON", "yes"] {
+            assert_eq!(parse_switch(on), Some(true), "{on}");
+        }
+        for unknown in ["", "-1", "abc", "2", "offf"] {
+            assert_eq!(parse_switch(unknown), None, "{unknown}");
+        }
+    }
+
+    #[test]
+    fn a_bad_aws_option_does_not_break_other_stores() {
+        let bad = opts(&[("aws_endpoint", "s3.internal"), ("aws_region", "us west")]);
+        // The S3 store reads those keys, so for it they are an error ...
+        assert!(engine("s3://bad-opts-a/x", &bad).is_err());
+        // ... and the stores that do not read them ignore them.
+        assert!(engine("gs://bad-opts-b/x", &bad).is_ok());
+        assert!(engine("file:///tmp/x", &bad).is_ok());
+        assert!(engine("memory:///x", &bad).is_ok());
+        // Azure reads its own endpoint key, not the AWS one.
+        assert!(engine("abfss://c@acct.dfs.core.windows.net/x", &bad).is_ok());
+        let bad_azure = opts(&[("azure_storage_endpoint", "not a url")]);
+        assert!(engine("abfss://c@acct.dfs.core.windows.net/x", &bad_azure).is_err());
+        assert!(engine("s3://bad-opts-c/x", &bad_azure).is_ok());
     }
 
     #[test]

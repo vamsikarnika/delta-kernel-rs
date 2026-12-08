@@ -21,6 +21,13 @@ pub mod ffi {
         /// Data file: an absolute local path, or a URL (`file://`, `s3://`, `s3a://`, `gs://`,
         /// `abfs://`, `abfss://`, `az://`). Read with the node's own cloud identity unless
         /// `props_*` say otherwise.
+        ///
+        /// The path part is RAW, not URL-encoded: a space is a space and `%` is a literal `%`.
+        /// It is encoded here, once, so that the store asks for exactly that key. Gluten sends the
+        /// name Spark gave the split with the partition-directory escapes undone
+        /// (`unescapePathName(file.filePath.toString)` in `VeloxIteratorApi.constructSplitInfo`),
+        /// which is the key the writer used. A caller that holds an encoded URL must decode it
+        /// first, or `a%20b` is read as the key `a%2520b`. (`table_root` is the opposite: a URL.)
         file_path: String,
         /// File size in bytes; <= 0 if unknown (one extra `head` request).
         file_size: i64,
@@ -109,10 +116,11 @@ fn new_reader(ctx: ffi::FfiDeltaScanContext) -> Result<Box<DeltaFileReader>, Str
     let deleted =
         reader::resolve_deleted_rows(&ctx.dv_descriptor_json, &ctx.table_root, &options, &engine)?;
     // The filter is a hint: Velox applies the real one. Bytes that do not decode (a Substrait
-    // version this build does not read, say) must not fail the read, so they push nothing.
+    // version this build does not read, say) must not fail the read, so they push nothing. Only
+    // that error is handled here: `lower` has no other, and a new kind would have to be decided.
     let pushed = match filter::lower(&ctx.substrait_filter_bytes, &schema) {
         Ok(pushed) => pushed,
-        Err(e) => {
+        Err(filter::DecodeError(e)) => {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
                 eprintln!(

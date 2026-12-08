@@ -39,16 +39,29 @@ pub struct Pushed {
     pub conjuncts: u32,
 }
 
+/// Bytes that are not a valid Substrait `ExtendedExpression`: the filter cannot be read at all,
+/// for instance because the caller speaks a newer Substrait than this build. It is the only way
+/// [`lower`] fails, and a type of its own so that a caller which wants to treat exactly this as "no
+/// pushdown" cannot also swallow an error of another kind added later.
+#[derive(Debug)]
+pub struct DecodeError(pub String);
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Decodes `bytes` and lowers what it can to a predicate over `schema`.
 ///
 /// `Ok(None)` means nothing can be pushed (no filter, or nothing in it is supported); the read is
 /// then unfiltered. `Err` is only for bytes that are not a valid `ExtendedExpression`.
-pub fn lower(bytes: &[u8], schema: &SchemaRef) -> Result<Option<Pushed>, String> {
+pub fn lower(bytes: &[u8], schema: &SchemaRef) -> Result<Option<Pushed>, DecodeError> {
     if bytes.is_empty() {
         return Ok(None);
     }
     let ext = ExtendedExpression::decode(bytes)
-        .map_err(|e| format!("cannot decode the pushed filter: {e}"))?;
+        .map_err(|e| DecodeError(format!("cannot decode the pushed filter: {e}")))?;
     let Some(base) = ext.base_schema.as_ref() else {
         return Ok(None);
     };

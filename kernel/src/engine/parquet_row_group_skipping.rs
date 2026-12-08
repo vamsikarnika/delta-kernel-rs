@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Days};
 use delta_kernel_derive::internal_api;
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
 use crate::arrow::datatypes::DataType as ArrowDataType;
@@ -81,6 +81,56 @@ pub(crate) trait ParquetRowGroupSkipping {
         row_indexes: Option<&mut RowIndexBuilder>,
     ) -> Self;
 }
+/// Where a row group starts in the file: the first byte of its first column chunk.
+///
+/// A writer that records `dictionary_page_offset = 0` (the file starts with the 4-byte `PAR1`
+/// magic, so 0 cannot be a page) would otherwise put every such group in the first split. The data
+/// page offset, then the row group's own file offset, stand in for it. A group with no columns
+/// has no bytes to start at and is `None`.
+fn row_group_start(group: &RowGroupMetaData) -> Option<u64> {
+    const MAGIC_LEN: u64 = 4;
+    let first = group.columns().first()?;
+    let (start, _) = first.byte_range();
+    if start >= MAGIC_LEN {
+        return Some(start);
+    }
+    let data_page = u64::try_from(first.data_page_offset()).ok();
+    data_page
+        .filter(|o| *o >= MAGIC_LEN)
+        .or_else(|| group.file_offset().and_then(|o| u64::try_from(o).ok()))
+        .filter(|o| *o >= MAGIC_LEN)
+}
+
+/// The ordinals of the row groups a read keeps: those that START inside `byte_range` (all of them
+/// when `None`), and of those the ones whose stats do not rule out `predicate`, if given.
+#[internal_api]
+pub(crate) fn kept_row_groups(
+    metadata: &crate::parquet::file::metadata::ParquetMetaData,
+    byte_range: Option<&Range<u64>>,
+    predicate: Option<&Predicate>,
+) -> Vec<usize> {
+    metadata
+        .row_groups()
+        .iter()
+        .enumerate()
+        .filter_map(|(ordinal, row_group)| {
+            if let Some(range) = byte_range {
+                match row_group_start(row_group) {
+                    Some(start) if range.contains(&start) => {}
+                    Some(_) => return None,
+                    None => {
+                        warn!("row group {ordinal} has no column to place it in a split; skipped");
+                        return None;
+                    }
+                }
+            }
+            predicate
+                .is_none_or(|p| RowGroupFilter::apply(row_group, p))
+                .then_some(ordinal)
+        })
+        .collect()
+}
+
 impl<T> ParquetRowGroupSkipping for ArrowReaderBuilder<T> {
     fn with_row_group_filter(
         self,
@@ -110,18 +160,7 @@ impl<T> ParquetRowGroupSkipping for ArrowReaderBuilder<T> {
         predicate: Option<&Predicate>,
         row_indexes: Option<&mut RowIndexBuilder>,
     ) -> Self {
-        let ordinals: Vec<_> = self
-            .metadata()
-            .row_groups()
-            .iter()
-            .enumerate()
-            .filter_map(|(ordinal, row_group)| {
-                let start = row_group.columns().first()?.byte_range().0;
-                (byte_range.contains(&start)
-                    && predicate.is_none_or(|p| RowGroupFilter::apply(row_group, p)))
-                .then_some(ordinal)
-            })
-            .collect();
+        let ordinals = kept_row_groups(self.metadata(), Some(&byte_range), predicate);
         debug!("with_row_groups_in_byte_range({byte_range:?}) = {ordinals:?})");
         if let Some(row_indexes) = row_indexes {
             row_indexes.select_row_groups(&ordinals);
